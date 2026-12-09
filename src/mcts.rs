@@ -1,0 +1,766 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use cozy_chess::{Color, Move};
+use rand::Rng;
+
+use crate::eval::{BatchEvalOutput, Evaluator};
+use crate::move_map::{move_to_policy_index, move_to_uci, POLICY_SIZE};
+use crate::position::{Position, TerminalResult};
+use crate::syzygy::{SyzygyTables, TbOutcome};
+
+#[derive(Clone, Debug)]
+pub struct SearchConfig {
+    pub cpuct: f32,
+    pub fpu_reduction: f32,
+    pub batch_size: usize,
+    pub virtual_loss: f32,
+    pub contempt: f32,
+    pub multipv: usize,
+    /// Sampling temperature for the first `temp_plies` half-moves (0.0 = deterministic).
+    pub opening_temp: f32,
+    pub temp_plies: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            cpuct: 1.75,
+            fpu_reduction: 0.25,
+            batch_size: 64,
+            virtual_loss: 1.0,
+            contempt: 0.0,
+            multipv: 1,
+            opening_temp: 0.0,
+            temp_plies: 12,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchLimits {
+    pub max_nodes: Option<u64>,
+    pub max_time_ms: Option<u64>,
+    pub max_depth: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PvLine {
+    pub multipv: usize,
+    pub visits: u32,
+    pub cp: i32,
+    pub wdl_mille: [u32; 3],
+    pub moves: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchResult {
+    pub best_move: Option<Move>,
+    pub best_move_uci: String,
+    pub ponder_uci: Option<String>,
+    pub total_nodes: u64,
+    pub elapsed_ms: u64,
+    pub nps: u64,
+    pub seldepth: usize,
+    pub lines: Vec<PvLine>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NodeState {
+    Unexpanded,
+    Expanded,
+    /// Terminal value from the PARENT's perspective (`+1.0` = parent wins, `0.0` = draw, `-1.0` = parent loses).
+    Terminal(f32, [f32; 3]),
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    mv: Option<Move>,
+    is_castle: bool,
+    prior: f32,
+    visits: u32,
+    virtual_loss: u32,
+    /// Sum of values from the PARENT's perspective (`[-1, 1]`).
+    value_sum: f64,
+    /// Sum of `[win, draw, loss]` from THIS node's side-to-move perspective.
+    wdl_sum: [f64; 3],
+    children_start: usize,
+    children_len: usize,
+    state: NodeState,
+}
+
+impl Node {
+    fn new(mv: Option<Move>, is_castle: bool, prior: f32) -> Self {
+        Self {
+            mv,
+            is_castle,
+            prior,
+            visits: 0,
+            virtual_loss: 0,
+            value_sum: 0.0,
+            wdl_sum: [0.0; 3],
+            children_start: 0,
+            children_len: 0,
+            state: NodeState::Unexpanded,
+        }
+    }
+
+    #[inline]
+    fn q_parent(&self) -> f64 {
+        if self.visits == 0 {
+            0.0
+        } else {
+            self.value_sum / (self.visits as f64)
+        }
+    }
+}
+
+pub struct MctsEngine {
+    nodes: Vec<Node>,
+    tt: HashMap<u64, (usize, [f32; 3])>,
+}
+
+impl Default for MctsEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MctsEngine {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec::with_capacity(65_536),
+            tt: HashMap::with_capacity(32_768),
+        }
+    }
+
+    pub fn search(
+        &mut self,
+        root_pos: &Position,
+        evaluator: &dyn Evaluator,
+        cfg: &SearchConfig,
+        limits: &SearchLimits,
+        stop_flag: &AtomicBool,
+    ) -> SearchResult {
+        self.search_with_syzygy(root_pos, evaluator, cfg, limits, stop_flag, None)
+    }
+
+    pub fn search_with_syzygy(
+        &mut self,
+        root_pos: &Position,
+        evaluator: &dyn Evaluator,
+        cfg: &SearchConfig,
+        limits: &SearchLimits,
+        stop_flag: &AtomicBool,
+        syzygy: Option<&SyzygyTables>,
+    ) -> SearchResult {
+        let start = Instant::now();
+        self.nodes.clear();
+        self.tt.clear();
+
+        let legal = root_pos.legal_moves();
+        if legal.is_empty() {
+            return SearchResult {
+                best_move: None,
+                best_move_uci: "0000".to_string(),
+                ponder_uci: None,
+                total_nodes: 0,
+                elapsed_ms: 0,
+                nps: 0,
+                seldepth: 0,
+                lines: Vec::new(),
+            };
+        }
+
+        // Create and immediately evaluate root
+        self.nodes.push(Node::new(None, false, 1.0));
+        let root_eval = evaluator.evaluate_batch(&[root_pos]);
+        self.expand_node(
+            0,
+            root_pos,
+            &root_eval[0].policy_logits,
+            root_eval[0].wdl,
+            cfg,
+            syzygy,
+        );
+
+        let mut total_evals: u64 = 1;
+        let mut seldepth: usize = 1;
+        let max_nodes = limits.max_nodes.unwrap_or(u64::MAX);
+        let batch_target = if limits.max_nodes.is_some() {
+            cfg.batch_size.min((max_nodes / 8).max(16) as usize).max(1)
+        } else if let Some(ms) = limits.max_time_ms {
+            let cap = if ms <= 1200 {
+                64
+            } else if ms <= 3000 {
+                128
+            } else {
+                256
+            };
+            cfg.batch_size.min(cap).max(1)
+        } else {
+            cfg.batch_size.max(1)
+        };
+
+        struct PendingLeaf {
+            node_idx: usize,
+            path: Vec<usize>,
+            pos: Position,
+        }
+
+        let mut pending: Vec<PendingLeaf> = (0..batch_target)
+            .map(|_| PendingLeaf {
+                node_idx: 0,
+                path: Vec::with_capacity(64),
+                pos: Position {
+                    board: root_pos.board.clone(),
+                    history: Vec::with_capacity(root_pos.history.len() + 64),
+                },
+            })
+            .collect();
+        let mut pending_len: usize;
+        let mut pending_set: HashSet<usize> = HashSet::with_capacity(batch_target);
+        let mut eval_out = BatchEvalOutput::default();
+
+        while total_evals < max_nodes && !stop_flag.load(Ordering::Relaxed) {
+            if let Some(ms) = limits.max_time_ms {
+                if start.elapsed().as_millis() as u64 >= ms {
+                    break;
+                }
+            }
+
+            pending_len = 0;
+            pending_set.clear();
+
+            // Collect up to `batch_target` leaves via PUCT + Virtual Loss
+            let max_attempts = batch_target * 2;
+            for _ in 0..max_attempts {
+                if pending_len >= batch_target || total_evals + (pending_len as u64) >= max_nodes {
+                    break;
+                }
+
+                let slot = &mut pending[pending_len];
+                let leaf_idx = self.select_leaf_into(root_pos, cfg, &mut slot.pos, &mut slot.path);
+                seldepth = seldepth.max(slot.path.len());
+
+                match self.nodes[leaf_idx].state {
+                    NodeState::Terminal(val_parent, wdl_node) => {
+                        self.backup_path(&pending[pending_len].path, val_parent, wdl_node, false);
+                        total_evals += 1;
+                    }
+                    NodeState::Unexpanded => {
+                        if pending_set.contains(&leaf_idx) {
+                            self.remove_virtual_loss(&pending[pending_len].path);
+                            if pending_len >= (batch_target / 2).max(1) {
+                                break;
+                            }
+                            continue;
+                        }
+                        let slot = &pending[pending_len];
+                        if slot.pos.repetition_count() == 0 && slot.pos.board.halfmove_clock() < 60 {
+                            if let Some(&(src_idx, cached_wdl)) = self.tt.get(&slot.pos.board.hash()) {
+                                let val_parent = self.expand_from_cache(
+                                    leaf_idx,
+                                    &pending[pending_len].pos,
+                                    src_idx,
+                                    cached_wdl,
+                                    cfg,
+                                );
+                                self.backup_path(&pending[pending_len].path, val_parent, cached_wdl, true);
+                                total_evals += 1;
+                                continue;
+                            }
+                        }
+                        pending_set.insert(leaf_idx);
+                        pending[pending_len].node_idx = leaf_idx;
+                        pending_len += 1;
+                    }
+                    NodeState::Expanded => {
+                        self.remove_virtual_loss(&pending[pending_len].path);
+                        break;
+                    }
+                }
+            }
+
+            if pending_len == 0 {
+                if total_evals >= max_nodes {
+                    break;
+                }
+                continue;
+            }
+
+            let pos_refs: Vec<&Position> = pending[..pending_len].iter().map(|p| &p.pos).collect();
+            evaluator.evaluate_batch_flat(&pos_refs, &mut eval_out);
+
+            for (i, leaf) in pending[..pending_len].iter().enumerate() {
+                let p_start = i * POLICY_SIZE;
+                let policy_slice = &eval_out.policy_logits[p_start..p_start + POLICY_SIZE];
+                let wdl = eval_out.wdl[i];
+                let val_parent =
+                    self.expand_node(leaf.node_idx, &leaf.pos, policy_slice, wdl, cfg, syzygy);
+                self.backup_path(&leaf.path, val_parent, wdl, true);
+                total_evals += 1;
+            }
+        }
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let nps = if elapsed_ms > 0 {
+            total_evals.saturating_mul(1000) / elapsed_ms
+        } else {
+            total_evals.saturating_mul(1000)
+        };
+
+        let ply = (root_pos.board.fullmove_number() as usize).saturating_sub(1) * 2
+            + usize::from(root_pos.side_to_move() == Color::Black);
+        let allow_temp = cfg.opening_temp > 0.0 && ply < cfg.temp_plies;
+
+        self.build_result(cfg, allow_temp, total_evals, elapsed_ms, nps, seldepth)
+    }
+
+    fn select_leaf_into(
+        &mut self,
+        root_pos: &Position,
+        cfg: &SearchConfig,
+        pos: &mut Position,
+        path: &mut Vec<usize>,
+    ) -> usize {
+        let mut cur_idx = 0usize;
+        pos.board = root_pos.board.clone();
+        pos.history.clear();
+        pos.history.extend_from_slice(&root_pos.history);
+        path.clear();
+        path.push(0);
+
+        loop {
+            let node = &self.nodes[cur_idx];
+            if !matches!(node.state, NodeState::Expanded) || node.children_len == 0 {
+                return cur_idx;
+            }
+
+            let parent_visits = (node.visits + node.virtual_loss).max(1) as f64;
+            let sqrt_parent = parent_visits.sqrt();
+            let parent_q = if node.visits > 0 {
+                // Convert parent's own value from child's perspective
+                -(node.value_sum / node.visits as f64)
+            } else {
+                0.0
+            };
+            let fpu = parent_q - (cfg.fpu_reduction as f64);
+
+            let start = node.children_start;
+            let end = start + node.children_len;
+
+            let mut best_child = start;
+            let mut best_score = f64::NEG_INFINITY;
+
+            for c_idx in start..end {
+                let child = &self.nodes[c_idx];
+                let eff_visits = (child.visits + child.virtual_loss) as f64;
+                let q = if eff_visits == 0.0 {
+                    fpu
+                } else {
+                    (child.value_sum - (child.virtual_loss as f64) * (cfg.virtual_loss as f64))
+                        / eff_visits
+                };
+                let u = (cfg.cpuct as f64) * (child.prior as f64) * (sqrt_parent / (1.0 + eff_visits));
+                let score = q + u;
+                if score > best_score {
+                    best_score = score;
+                    best_child = c_idx;
+                }
+            }
+
+            self.nodes[best_child].virtual_loss += 1;
+            if let Some(mv) = self.nodes[best_child].mv {
+                pos.make_move(mv);
+            }
+            path.push(best_child);
+            cur_idx = best_child;
+        }
+    }
+
+    fn remove_virtual_loss(&mut self, path: &[usize]) {
+        for &idx in path.iter().skip(1) {
+            self.nodes[idx].virtual_loss = self.nodes[idx].virtual_loss.saturating_sub(1);
+        }
+    }
+
+    /// Expands `node_idx` and returns the node's value from its **parent's** perspective (`[-1, 1]`).
+    fn expand_node(
+        &mut self,
+        node_idx: usize,
+        pos: &Position,
+        policy_logits: &[f32],
+        wdl: [f32; 3],
+        cfg: &SearchConfig,
+        syzygy: Option<&SyzygyTables>,
+    ) -> f32 {
+        if node_idx != 0 && pos.repetition_count() >= 2 {
+            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let parent_val = -draw_val_for_node;
+            self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
+            return parent_val;
+        }
+
+        match pos.terminal_result() {
+            TerminalResult::Win(winner) => {
+                // If `winner == !pos.side_to_move()`, then the parent just delivered mate (+1.0 for parent)
+                let parent_val = if winner != pos.side_to_move() {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let node_wdl = if parent_val > 0.0 {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                self.nodes[node_idx].state = NodeState::Terminal(parent_val, node_wdl);
+                return parent_val;
+            }
+            TerminalResult::Draw => {
+                let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+                let parent_val = -draw_val_for_node;
+                self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
+                return parent_val;
+            }
+            TerminalResult::Ongoing => {}
+        }
+
+        if node_idx != 0 {
+            if let Some(tb) = syzygy {
+                if let Some(outcome) = tb.probe_wdl(&pos.board) {
+                    let (parent_val, node_wdl) = match outcome {
+                        TbOutcome::Win => (-1.0f32, [1.0, 0.0, 0.0]),
+                        TbOutcome::Loss => (1.0f32, [0.0, 0.0, 1.0]),
+                        TbOutcome::Draw => {
+                            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+                            (-draw_val_for_node, [0.0, 1.0, 0.0])
+                        }
+                    };
+                    self.nodes[node_idx].state = NodeState::Terminal(parent_val, node_wdl);
+                    return parent_val;
+                }
+            }
+        }
+
+        let stm = pos.side_to_move();
+        let children_start = self.nodes.len();
+        let mut max_logit = f32::NEG_INFINITY;
+
+        pos.board.generate_moves(|piece_moves| {
+            for mv in piece_moves {
+                let is_castle = pos.is_castle_move(mv);
+                let p_idx = move_to_policy_index(mv, stm, is_castle);
+                let logit = policy_logits.get(p_idx).copied().unwrap_or(-10.0);
+                if logit > max_logit {
+                    max_logit = logit;
+                }
+                let mut child_node = Node::new(Some(mv), is_castle, logit);
+                let mut next = pos.board.clone();
+                next.play_unchecked(mv);
+                if !next.checkers().is_empty() && next.status() == cozy_chess::GameStatus::Won {
+                    // Mark immediate checkmate with negative sentinel so softmax skips it,
+                    // then restore prior >= 0.95 after normalization.
+                    child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+                }
+                self.nodes.push(child_node);
+            }
+            false
+        });
+
+        let children_len = self.nodes.len() - children_start;
+        if children_len == 0 {
+            self.nodes[node_idx].state = NodeState::Terminal(0.0, [0.0, 1.0, 0.0]);
+            return 0.0;
+        }
+
+        let mut sum_exp = 0.0f32;
+        for child in &mut self.nodes[children_start..children_start + children_len] {
+            let e = (child.prior - max_logit).exp();
+            child.prior = e;
+            sum_exp += e;
+        }
+        let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 1.0 };
+        for child in &mut self.nodes[children_start..children_start + children_len] {
+            child.prior *= inv_sum;
+            if matches!(child.state, NodeState::Terminal(_, _)) {
+                child.prior = child.prior.max(0.95);
+            }
+        }
+
+        self.nodes[node_idx].children_start = children_start;
+        self.nodes[node_idx].children_len = children_len;
+        self.nodes[node_idx].state = NodeState::Expanded;
+
+        if pos.repetition_count() == 0 && pos.board.halfmove_clock() < 60 && self.tt.len() < 131_072 {
+            self.tt.entry(pos.board.hash()).or_insert((node_idx, wdl));
+        }
+
+        // `wdl` is from `pos.side_to_move()`'s perspective -> negate for parent's perspective
+        let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
+        node_val = apply_endgame_shaping(&pos.board, node_val);
+        -node_val
+    }
+
+    fn expand_from_cache(
+        &mut self,
+        node_idx: usize,
+        pos: &Position,
+        src_idx: usize,
+        wdl: [f32; 3],
+        cfg: &SearchConfig,
+    ) -> f32 {
+        let src_start = self.nodes[src_idx].children_start;
+        let src_len = self.nodes[src_idx].children_len;
+        let children_start = self.nodes.len();
+        self.nodes.reserve(src_len);
+        for j in src_start..src_start + src_len {
+            let src = &self.nodes[j];
+            let mut child = Node::new(src.mv, src.is_castle, src.prior);
+            if matches!(src.state, NodeState::Terminal(1.0, _)) {
+                child.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+            }
+            self.nodes.push(child);
+        }
+        self.nodes[node_idx].children_start = children_start;
+        self.nodes[node_idx].children_len = src_len;
+        self.nodes[node_idx].state = NodeState::Expanded;
+
+        let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
+        node_val = apply_endgame_shaping(&pos.board, node_val);
+        -node_val
+    }
+
+    fn backup_path(
+        &mut self,
+        path: &[usize],
+        leaf_val_parent: f32,
+        leaf_wdl_node: [f32; 3],
+        clear_virtual_loss: bool,
+    ) {
+        let mut val = leaf_val_parent as f64;
+        let mut wdl = [
+            leaf_wdl_node[0] as f64,
+            leaf_wdl_node[1] as f64,
+            leaf_wdl_node[2] as f64,
+        ];
+
+        for (step_from_leaf, &idx) in path.iter().rev().enumerate() {
+            let node = &mut self.nodes[idx];
+            if clear_virtual_loss && idx != 0 {
+                node.virtual_loss = node.virtual_loss.saturating_sub(1);
+            }
+            node.visits += 1;
+            node.value_sum += val;
+            node.wdl_sum[0] += wdl[0];
+            node.wdl_sum[1] += wdl[1];
+            node.wdl_sum[2] += wdl[2];
+
+            // Alternate perspective going up the tree with slight distance discount
+            // so shorter mates and faster wins always outrank stalling checks.
+            let _ = step_from_leaf;
+            val = -(val * 0.992);
+            wdl = [wdl[2], wdl[1], wdl[0]];
+        }
+    }
+
+    fn build_result(
+        &self,
+        cfg: &SearchConfig,
+        allow_temp: bool,
+        total_nodes: u64,
+        elapsed_ms: u64,
+        nps: u64,
+        seldepth: usize,
+    ) -> SearchResult {
+        let root = &self.nodes[0];
+        let start = root.children_start;
+        let end = start + root.children_len;
+        let mut children: Vec<usize> = (start..end).collect();
+        let lcb_score = |idx: usize| -> f64 {
+            let n = &self.nodes[idx];
+            if n.visits == 0 {
+                -10.0 + n.prior as f64
+            } else {
+                n.q_parent() - 0.18 / (n.visits as f64).sqrt()
+            }
+        };
+        children.sort_by(|&a, &b| {
+            lcb_score(b)
+                .partial_cmp(&lcb_score(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| self.nodes[b].visits.cmp(&self.nodes[a].visits))
+        });
+
+        let multipv = cfg.multipv.max(1).min(children.len().max(1));
+        let mut lines = Vec::with_capacity(multipv);
+
+        for (rank, &c_idx) in children.iter().take(multipv).enumerate() {
+            let child = &self.nodes[c_idx];
+            let q = child.q_parent();
+            let cp = q_to_cp(q);
+            let wdl_mille = if child.visits > 0 {
+                // child.wdl_sum is from child's STM (opponent); invert for root's STM!
+                let v = child.visits as f64;
+                let w = ((child.wdl_sum[2] / v) * 1000.0).round() as u32;
+                let d = ((child.wdl_sum[1] / v) * 1000.0).round() as u32;
+                let l = 1000u32.saturating_sub(w + d);
+                [w, d, l]
+            } else {
+                [333, 334, 333]
+            };
+
+            let pv_moves = self.extract_pv(c_idx, 12);
+            lines.push(PvLine {
+                multipv: rank + 1,
+                visits: child.visits,
+                cp,
+                wdl_mille,
+                moves: pv_moves,
+            });
+        }
+
+        let chosen_idx = if allow_temp && children.len() > 1 {
+            let best_q = self.nodes[children[0]].q_parent();
+            let temp = cfg.opening_temp.clamp(0.1, 2.0) as f64;
+            let mut weights: Vec<(usize, f64)> = Vec::new();
+            let mut total_w = 0.0;
+            for &c_idx in children.iter().take(4) {
+                let c = &self.nodes[c_idx];
+                if c.visits > 0 && c.q_parent() >= best_q - 0.10 {
+                    let w = (c.visits as f64).powf(0.45 / temp.max(0.5));
+                    total_w += w;
+                    weights.push((c_idx, w));
+                }
+            }
+            if weights.len() > 1 && total_w > 0.0 {
+                let mut r = rand::thread_rng().gen_range(0.0..total_w);
+                let mut picked = children[0];
+                for (c_idx, w) in weights {
+                    if r <= w {
+                        picked = c_idx;
+                        break;
+                    }
+                    r -= w;
+                }
+                Some(picked)
+            } else {
+                children.first().copied()
+            }
+        } else {
+            children.first().copied()
+        };
+
+        let best_node = chosen_idx.map(|idx| &self.nodes[idx]);
+        let best_move = best_node.and_then(|n| n.mv);
+        let best_move_uci = best_node
+            .and_then(|n| n.mv.map(|m| move_to_uci(m, n.is_castle)))
+            .unwrap_or_else(|| "0000".to_string());
+        let ponder_uci = chosen_idx
+            .and_then(|idx| self.extract_pv(idx, 2).get(1).cloned());
+
+        SearchResult {
+            best_move,
+            best_move_uci,
+            ponder_uci,
+            total_nodes,
+            elapsed_ms,
+            nps,
+            seldepth,
+            lines,
+        }
+    }
+
+    fn extract_pv(&self, start_child_idx: usize, max_len: usize) -> Vec<String> {
+        let mut pv = Vec::with_capacity(max_len);
+        let mut cur = start_child_idx;
+
+        for _ in 0..max_len {
+            let node = &self.nodes[cur];
+            if let Some(mv) = node.mv {
+                pv.push(move_to_uci(mv, node.is_castle));
+            } else {
+                break;
+            }
+            if node.children_len == 0 {
+                break;
+            }
+            let s = node.children_start;
+            let e = s + node.children_len;
+            let next = (s..e).max_by_key(|&i| self.nodes[i].visits);
+            match next {
+                Some(n_idx) if self.nodes[n_idx].visits > 0 => cur = n_idx,
+                _ => break,
+            }
+        }
+        pv
+    }
+}
+
+#[inline]
+pub fn q_to_cp(q: f64) -> i32 {
+    let clamped = q.clamp(-0.995, 0.995);
+    let win_prob = 0.5 * (clamped + 1.0);
+    let cp = 350.0 * (win_prob / (1.0 - win_prob)).ln();
+    cp.round().clamp(-30000.0, 30000.0) as i32
+}
+
+/// Applies lightweight material tie-breaking, endgame mop-up (pushing lone king
+/// toward the edge/corner), and 50-move clock decay to break winning loops.
+#[inline]
+fn apply_endgame_shaping(board: &cozy_chess::Board, raw_val: f32) -> f32 {
+    use cozy_chess::{Color, Piece};
+
+    let stm = board.side_to_move();
+    let opp = !stm;
+
+    let piece_cp = |c: Color| -> i32 {
+        let bb = board.colors(c);
+        (board.pieces(Piece::Pawn) & bb).len() as i32 * 100
+            + (board.pieces(Piece::Knight) & bb).len() as i32 * 300
+            + (board.pieces(Piece::Bishop) & bb).len() as i32 * 320
+            + (board.pieces(Piece::Rook) & bb).len() as i32 * 500
+            + (board.pieces(Piece::Queen) & bb).len() as i32 * 900
+    };
+
+    let mat_diff = piece_cp(stm) - piece_cp(opp);
+    // Soft-compress saturated evaluations (> 0.82) so material/mop-up shaping stays
+    // meaningful in winning positions while remaining strictly below forced checkmates.
+    let base = if raw_val.abs() > 0.82 {
+        raw_val.signum() * (0.82 + (raw_val.abs() - 0.82) * 0.35)
+    } else {
+        raw_val
+    };
+    let mut val = base + 0.035 * (mat_diff as f32 / 900.0).clamp(-2.2, 2.2);
+
+    if mat_diff.abs() >= 400 {
+        let (win_c, lose_c, sign) = if mat_diff > 0 {
+            (stm, opp, 1.0f32)
+        } else {
+            (opp, stm, -1.0f32)
+        };
+        let lose_non_king = (board.colors(lose_c) & !board.pieces(Piece::King)).len();
+        if lose_non_king <= 2 {
+            let wk = board.king(win_c);
+            let lk = board.king(lose_c);
+            let df = (lk.file() as i32 as f32 - 3.5).abs();
+            let dr = (lk.rank() as i32 as f32 - 3.5).abs();
+            let edge = df.max(dr) / 3.5;
+            let corner = (df + dr) / 7.0;
+            let k_dist = ((wk.file() as i32 - lk.file() as i32).abs()
+                + (wk.rank() as i32 - lk.rank() as i32).abs()) as f32;
+            let close = (14.0 - k_dist) / 14.0;
+            val += sign * 0.040 * (0.60 * (0.5 * edge + 0.5 * corner) + 0.40 * close);
+        }
+    }
+
+    let hm = board.halfmove_clock();
+    if hm >= 40 {
+        let decay = 1.0 - ((hm - 40) as f32 / 70.0).clamp(0.0, 0.85);
+        val *= decay;
+    }
+
+    val.clamp(-0.975, 0.975)
+}

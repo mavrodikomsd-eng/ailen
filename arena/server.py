@@ -1,0 +1,457 @@
+import json
+import os
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import chess
+import chess.pgn
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+ENGINE_PATH = ROOT_DIR / "target" / "release" / "ailen.exe"
+WEIGHTS_DIR = ROOT_DIR / "weights"
+ARENA_HTML = Path(__file__).resolve().parent / "index.html"
+ARENA_PGN_LOG = ROOT_DIR / "data" / "arena_games.pgn"
+
+
+class UciEngineClient:
+    def __init__(self, exe_path: Path):
+        self.proc = subprocess.Popen(
+            [str(exe_path)],
+            cwd=str(ROOT_DIR),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self.lock = threading.Lock()
+        self._send("uci")
+        self._read_until("uciok")
+        self._send("isready")
+        self._read_until("readyok")
+
+    def _send(self, cmd: str):
+        assert self.proc.stdin is not None
+        self.proc.stdin.write(cmd + "\n")
+        self.proc.stdin.flush()
+
+    def _read_until(self, marker: str) -> list[str]:
+        assert self.proc.stdout is not None
+        lines = []
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                break
+            line = line.strip()
+            lines.append(line)
+            if line.startswith(marker):
+                break
+        return lines
+
+    def configure(self, weights: str, batch_size: int, opening_temp: int):
+        with self.lock:
+            if weights == "__heuristic__":
+                self._send("setoption name WeightsFile value <empty>")
+            else:
+                self._send(f"setoption name WeightsFile value {weights}")
+            self._send(f"setoption name BatchSize value {batch_size}")
+            self._send(f"setoption name OpeningTemp value {opening_temp}")
+            self._send("setoption name MultiPV value 1")
+            self._send("isready")
+            self._read_until("readyok")
+
+    def search(self, fen: str, uci_moves: list[str], nodes: int) -> dict:
+        with self.lock:
+            if uci_moves:
+                self._send(f"position startpos moves {' '.join(uci_moves)}")
+            else:
+                self._send(f"position fen {fen}")
+            self._send(f"go nodes {nodes}")
+
+            lines = self._read_until("bestmove")
+            bestmove = None
+            cp = 0
+            wdl = [333, 334, 333]
+            nps = 0
+            pv = []
+            for line in lines:
+                parts = line.split()
+                if not parts:
+                    continue
+                if parts[0] == "info" and "score" in parts:
+                    if "cp" in parts:
+                        idx = parts.index("cp")
+                        if idx + 1 < len(parts):
+                            cp = int(parts[idx + 1])
+                    if "wdl" in parts:
+                        idx = parts.index("wdl")
+                        if idx + 3 < len(parts):
+                            wdl = [int(parts[idx + 1]), int(parts[idx + 2]), int(parts[idx + 3])]
+                    if "nps" in parts:
+                        idx = parts.index("nps")
+                        if idx + 1 < len(parts):
+                            nps = int(parts[idx + 1])
+                    if "pv" in parts:
+                        idx = parts.index("pv")
+                        pv = parts[idx + 1 :]
+                elif parts[0] == "bestmove" and len(parts) >= 2:
+                    bestmove = parts[1]
+
+            return {
+                "bestmove": bestmove,
+                "cp": cp,
+                "wdl": wdl,
+                "nps": nps,
+                "pv": pv,
+            }
+
+    def close(self):
+        try:
+            self._send("quit")
+            self.proc.wait(timeout=2)
+        except Exception:
+            self.proc.kill()
+
+
+class ArenaState:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = False
+        self.stop_event = threading.Event()
+        self.human_move_event = threading.Event()
+        self.thread: threading.Thread | None = None
+
+        self.white_model = "weights/ailen-tiny-v1.onnx"
+        self.black_model = "__heuristic__"
+        self.nodes = 128
+        self.batch_size = 32
+        self.delay_ms = 350
+        self.opening_temp = 85
+
+        self.board = chess.Board()
+        self.uci_moves: list[str] = []
+        self.san_moves: list[str] = []
+        self.eval_history: list[int] = [0]  # White perspective cp
+        self.last_info = {
+            "cp_white": 0,
+            "wdl_white": [333, 334, 333],
+            "nps": 0,
+            "pv": [],
+            "last_move": None,
+        }
+        self.status_text = "Готово к запуску"
+        self.result = "*"
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            is_white_human = self.white_model == "__human__"
+            is_black_human = self.black_model == "__human__"
+            human_turn = self.running and (
+                (self.board.turn == chess.WHITE and is_white_human)
+                or (self.board.turn == chess.BLACK and is_black_human)
+            )
+            return {
+                "running": self.running,
+                "fen": self.board.fen(),
+                "turn": "w" if self.board.turn == chess.WHITE else "b",
+                "human_turn": human_turn,
+                "legal_moves": [m.uci() for m in self.board.legal_moves] if human_turn else [],
+                "white_model": self.white_model,
+                "black_model": self.black_model,
+                "nodes": self.nodes,
+                "batch_size": self.batch_size,
+                "delay_ms": self.delay_ms,
+                "san_moves": list(self.san_moves),
+                "eval_history": list(self.eval_history),
+                "last_info": dict(self.last_info),
+                "status_text": self.status_text,
+                "result": self.result,
+                "in_check": self.board.is_check(),
+            }
+
+    def reset(self):
+        self.stop()
+        with self.lock:
+            self.board = chess.Board()
+            self.uci_moves = []
+            self.san_moves = []
+            self.eval_history = [0]
+            self.last_info = {
+                "cp_white": 0,
+                "wdl_white": [333, 334, 333],
+                "nps": 0,
+                "pv": [],
+                "last_move": None,
+            }
+            self.status_text = "Партия сброшена"
+            self.result = "*"
+
+    def stop(self):
+        self.stop_event.set()
+        self.human_move_event.set()
+        t = self.thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=3)
+        with self.lock:
+            self.running = False
+            if self.result == "*":
+                self.status_text = "Пауза"
+
+    def start(self, white_model: str, black_model: str, nodes: int, batch_size: int, delay_ms: int, opening_temp: int = 85):
+        self.stop()
+        with self.lock:
+            if self.board.is_game_over(claim_draw=True):
+                self.board = chess.Board()
+                self.uci_moves = []
+                self.san_moves = []
+                self.eval_history = [0]
+                self.result = "*"
+
+            self.white_model = white_model
+            self.black_model = black_model
+            self.nodes = max(1, min(4096, nodes))
+            self.batch_size = max(1, min(256, batch_size))
+            self.delay_ms = max(0, min(3000, delay_ms))
+            self.opening_temp = max(0, min(200, opening_temp))
+            self.stop_event.clear()
+            self.human_move_event.clear()
+            self.running = True
+            self.status_text = "Запуск движков..."
+
+        self.thread = threading.Thread(target=self._match_loop, daemon=True)
+        self.thread.start()
+
+    def submit_human_move(self, uci_str: str) -> tuple[bool, str]:
+        with self.lock:
+            if not self.running:
+                return False, "Партия не запущена"
+            turn = self.board.turn
+            is_human = (turn == chess.WHITE and self.white_model == "__human__") or (
+                turn == chess.BLACK and self.black_model == "__human__"
+            )
+            if not is_human:
+                return False, "Сейчас ход движка"
+            try:
+                mv = chess.Move.from_uci(uci_str)
+            except ValueError:
+                return False, "Некорректный формат хода"
+            if mv not in self.board.legal_moves:
+                return False, "Нелегальный ход"
+
+            san = self.board.san(mv)
+            self.board.push(mv)
+            self.uci_moves.append(uci_str)
+            self.san_moves.append(san)
+            self.last_info["last_move"] = uci_str
+
+            if self.board.is_game_over(claim_draw=True):
+                outcome = self.board.outcome(claim_draw=True)
+                self.result = outcome.result() if outcome else "1/2-1/2"
+                reason = outcome.termination.name if outcome else "DRAW"
+                self.status_text = f"Финал ({reason}): {self.result}"
+                self._append_pgn_locked()
+                self.running = False
+
+            self.human_move_event.set()
+            return True, "OK"
+
+    def _append_pgn_locked(self):
+        try:
+            ARENA_PGN_LOG.parent.mkdir(parents=True, exist_ok=True)
+            game = chess.pgn.Game()
+            game.headers["Event"] = "Ailen Arena"
+            game.headers["White"] = Path(self.white_model).name if self.white_model != "__heuristic__" else "Heuristic"
+            game.headers["Black"] = Path(self.black_model).name if self.black_model != "__heuristic__" else "Heuristic"
+            game.headers["Result"] = self.result
+            node = game
+            b = chess.Board()
+            for uci in self.uci_moves:
+                mv = chess.Move.from_uci(uci)
+                node = node.add_variation(mv)
+                b.push(mv)
+            with open(ARENA_PGN_LOG, "a", encoding="utf-8") as f:
+                print(game, file=f, end="\n\n")
+        except Exception:
+            pass
+
+    def _match_loop(self):
+        if not ENGINE_PATH.exists():
+            with self.lock:
+                self.running = False
+                self.status_text = f"Не найден {ENGINE_PATH}"
+            return
+
+        white_eng = None if self.white_model == "__human__" else UciEngineClient(ENGINE_PATH)
+        black_eng = None if self.black_model == "__human__" else UciEngineClient(ENGINE_PATH)
+        try:
+            if white_eng:
+                white_eng.configure(self.white_model, self.batch_size, self.opening_temp)
+            if black_eng:
+                black_eng.configure(self.black_model, self.batch_size, self.opening_temp)
+
+            while not self.stop_event.is_set():
+                with self.lock:
+                    if self.board.is_game_over(claim_draw=True):
+                        outcome = self.board.outcome(claim_draw=True)
+                        self.result = outcome.result() if outcome else "1/2-1/2"
+                        self.status_text = f"Игра окончена: {self.result}"
+                        self.running = False
+                        break
+                    turn = self.board.turn
+                    fen = self.board.fen()
+                    moves_copy = list(self.uci_moves)
+                    nodes = self.nodes
+                    delay_ms = self.delay_ms
+                    eng = white_eng if turn == chess.WHITE else black_eng
+                    if eng is None:
+                        self.status_text = (
+                            "Ваш ход (белые)..." if turn == chess.WHITE else "Ваш ход (чёрные)..."
+                        )
+                    else:
+                        self.status_text = "Ход белых..." if turn == chess.WHITE else "Ход чёрных..."
+
+                if eng is None:
+                    self.human_move_event.clear()
+                    while not self.stop_event.is_set():
+                        if self.human_move_event.wait(timeout=0.2):
+                            break
+                    continue
+
+                res = eng.search(fen, moves_copy, nodes)
+                bm = res["bestmove"]
+                if not bm or bm == "0000":
+                    with self.lock:
+                        self.status_text = "Движок не вернул ход"
+                        self.running = False
+                    break
+
+                with self.lock:
+                    mv = chess.Move.from_uci(bm)
+                    if mv not in self.board.legal_moves:
+                        self.status_text = f"Нелегальный ход от движка: {bm}"
+                        self.running = False
+                        break
+                    san = self.board.san(mv)
+                    self.board.push(mv)
+                    self.uci_moves.append(bm)
+                    self.san_moves.append(san)
+
+                    cp_white = res["cp"] if turn == chess.WHITE else -res["cp"]
+                    wdl = res["wdl"]
+                    wdl_white = wdl if turn == chess.WHITE else [wdl[2], wdl[1], wdl[0]]
+                    self.eval_history.append(cp_white)
+                    self.last_info = {
+                        "cp_white": cp_white,
+                        "wdl_white": wdl_white,
+                        "nps": res["nps"],
+                        "pv": res["pv"][:5],
+                        "last_move": bm,
+                    }
+
+                    if self.board.is_game_over(claim_draw=True):
+                        outcome = self.board.outcome(claim_draw=True)
+                        self.result = outcome.result() if outcome else "1/2-1/2"
+                        reason = outcome.termination.name if outcome else "DRAW"
+                        self.status_text = f"Финал ({reason}): {self.result}"
+                        self._append_pgn_locked()
+                        self.running = False
+                        break
+
+                if delay_ms > 0:
+                    time.sleep(delay_ms / 1000.0)
+        finally:
+            if white_eng:
+                white_eng.close()
+            if black_eng:
+                black_eng.close()
+
+
+ARENA = ArenaState()
+
+
+def list_models() -> list[dict]:
+    models = [
+        {"id": "__human__", "label": "Человек (играть мышкой)"},
+        {"id": "__heuristic__", "label": "Heuristic (базовая эвристика без ONNX)"},
+    ]
+    if WEIGHTS_DIR.exists():
+        for p in sorted(WEIGHTS_DIR.glob("*.onnx")):
+            rel = f"weights/{p.name}"
+            size_mb = p.stat().st_size / (1024 * 1024)
+            models.append({"id": rel, "label": f"{p.name} ({size_mb:.1f} MB)"})
+    return models
+
+
+class ArenaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send_json(self, data: dict, code: int = 200):
+        raw = json.dumps(data).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/":
+            html = ARENA_HTML.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+        elif parsed.path == "/api/models":
+            self._send_json({"models": list_models()})
+        elif parsed.path == "/api/state":
+            self._send_json(ARENA.snapshot())
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b"{}"
+        payload = json.loads(body.decode("utf-8") or "{}")
+
+        if parsed.path == "/api/start":
+            ARENA.start(
+                white_model=payload.get("white_model", "weights/ailen-tiny-v1.onnx"),
+                black_model=payload.get("black_model", "__heuristic__"),
+                nodes=int(payload.get("nodes", 128)),
+                batch_size=int(payload.get("batch_size", 32)),
+                delay_ms=int(payload.get("delay_ms", 350)),
+                opening_temp=int(payload.get("opening_temp", 85)),
+            )
+            self._send_json(ARENA.snapshot())
+        elif parsed.path == "/api/stop":
+            ARENA.stop()
+            self._send_json(ARENA.snapshot())
+        elif parsed.path == "/api/reset":
+            ARENA.reset()
+            self._send_json(ARENA.snapshot())
+        elif parsed.path == "/api/move":
+            ok, msg = ARENA.submit_human_move(payload.get("move", ""))
+            if ok:
+                self._send_json(ARENA.snapshot())
+            else:
+                self._send_json({"error": msg}, code=400)
+        else:
+            self.send_error(404)
+
+
+def main():
+    port = int(os.environ.get("AILEN_ARENA_PORT", "8765"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), ArenaHandler)
+    print(f"Ailen Arena running at http://127.0.0.1:{port}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

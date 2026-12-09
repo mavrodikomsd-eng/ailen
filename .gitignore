@@ -1,0 +1,9 @@
+/target/
+/data/
+/syzygy/
+/weights/*.pt
+/weights/*.onnx
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log

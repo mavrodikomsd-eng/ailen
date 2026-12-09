@@ -1,0 +1,17 @@
+[package]
+name = "ailen"
+version = "0.1.0"
+edition = "2021"
+description = "Ailen — neural MCTS UCI chess engine"
+
+[dependencies]
+cozy-chess = "0.3"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "cuda", "directml", "load-dynamic", "api-22"] }
+rand = "0.8"
+shakmaty = "0.30.3"
+shakmaty-syzygy = "0.28.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

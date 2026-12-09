@@ -1,0 +1,240 @@
+import argparse
+import glob
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from encoding import POLICY_SIZE, SHARD_DTYPE, unpack_planes_batch
+from model import AILEN_PRESETS, AilenNet, INPUT_PLANES
+
+
+class ShardDataset(Dataset):
+    def __init__(self, shard_paths: list[Path], start_ratio: float = 0.0, end_ratio: float = 1.0):
+        self.arrays = []
+        self.cum_sizes = [0]
+        for p in shard_paths:
+            arr = np.memmap(p, dtype=SHARD_DTYPE, mode="r")
+            n = len(arr)
+            s = int(n * start_ratio)
+            e = int(n * end_ratio)
+            if e > s:
+                self.arrays.append(arr[s:e])
+                self.cum_sizes.append(self.cum_sizes[-1] + (e - s))
+
+    def __len__(self) -> int:
+        return self.cum_sizes[-1]
+
+    def __getitem__(self, idx: int):
+        # Binary search shard index
+        lo, hi = 0, len(self.arrays) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if self.cum_sizes[mid] <= idx:
+                lo = mid
+            else:
+                hi = mid - 1
+        rec = self.arrays[lo][idx - self.cum_sizes[lo]]
+        return (
+            np.array(rec["planes_bb"], copy=True),
+            int(rec["halfmove"]),
+            np.array(rec["wdl"], copy=True),
+            np.array(rec["move_indices"], copy=True),
+            np.array(rec["move_probs"], copy=True),
+        )
+
+
+def collate_batch(batch):
+    planes_bb = np.stack([b[0] for b in batch], axis=0)
+    halfmove = np.array([b[1] for b in batch], dtype=np.uint8)
+    x = unpack_planes_batch(planes_bb, halfmove)
+    wdl = np.stack([b[2] for b in batch], axis=0)
+    move_idx = np.stack([b[3] for b in batch], axis=0).astype(np.int64)
+    move_prob = np.stack([b[4] for b in batch], axis=0)
+    return (
+        torch.from_numpy(x),
+        torch.from_numpy(wdl),
+        torch.from_numpy(move_idx),
+        torch.from_numpy(move_prob),
+    )
+
+
+def compute_loss(model, x, wdl, move_idx, move_prob, value_weight: float):
+    policy_logits, wdl_logits = model.forward_logits(x)
+    policy_logits = policy_logits.float()
+    wdl_logits = wdl_logits.float()
+
+    # Build sparse soft policy target on device in float32
+    target_policy = torch.zeros_like(policy_logits)
+    target_policy.scatter_add_(1, move_idx, move_prob.float())
+
+    log_probs = F.log_softmax(policy_logits, dim=-1)
+    policy_loss = -(target_policy * log_probs).sum(dim=-1).mean()
+
+    wdl_log_probs = F.log_softmax(wdl_logits, dim=-1)
+    value_loss = -(wdl.float() * wdl_log_probs).sum(dim=-1).mean()
+
+    total_loss = policy_loss + value_weight * value_loss
+    return total_loss, policy_loss.item(), value_loss.item()
+
+
+def export_model_onnx(model: AilenNet, out_path: Path):
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    model_cpu = model.eval().to("cpu")
+    dummy = torch.randn(2, INPUT_PLANES, 8, 8, dtype=torch.float32)
+    torch.onnx.export(
+        model_cpu,
+        dummy,
+        str(out_path),
+        input_names=["board_planes"],
+        output_names=["policy_logits", "wdl_probs"],
+        dynamic_axes={
+            "board_planes": {0: "batch"},
+            "policy_logits": {0: "batch"},
+            "wdl_probs": {0: "batch"},
+        },
+        opset_version=18,
+        dynamo=False,
+        do_constant_folding=True,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train Ailen neural chess model")
+    parser.add_argument("--preset", choices=list(AILEN_PRESETS.keys()), default="tiny")
+    parser.add_argument("--data", nargs="+", required=True, help="Directories or .bin shard globs")
+    parser.add_argument("--out-name", type=str, default="ailen-tiny-v1")
+    parser.add_argument("--weights-dir", type=str, default="weights")
+    parser.add_argument("--resume", type=str, default=None, help="Optional .pt checkpoint for fine-tuning / warm-start")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--lr", type=float, default=1.5e-3)
+    parser.add_argument("--value-weight", type=float, default=0.5)
+    parser.add_argument("--val-frac", type=float, default=0.02)
+    parser.add_argument("--workers", type=int, default=2)
+    args = parser.parse_args()
+
+    shard_paths: list[Path] = []
+    for item in args.data:
+        p = Path(item)
+        if p.is_dir():
+            shard_paths.extend(sorted(p.glob("*.bin")))
+        else:
+            shard_paths.extend(Path(g) for g in sorted(glob.glob(item)))
+
+    if not shard_paths:
+        raise SystemExit(f"No .bin shards found in {args.data}")
+
+    train_ds = ShardDataset(shard_paths, start_ratio=0.0, end_ratio=1.0 - args.val_frac)
+    val_ds = ShardDataset(shard_paths, start_ratio=1.0 - args.val_frac, end_ratio=1.0)
+    print(f"Loaded {len(shard_paths)} shard(s): train={len(train_ds):,}, val={len(val_ds):,}")
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    print(f"Device: {device} (bf16={use_bf16})")
+
+    model = AilenNet.from_preset(args.preset)
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        model.load_state_dict(ckpt["model"])
+        print(f"Resumed weights from {args.resume}")
+    model.to(device)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.workers,
+        collate_fn=collate_batch,
+        pin_memory=(device.type == "cuda"),
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.workers,
+        collate_fn=collate_batch,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    total_steps = max(1, len(train_loader) * args.epochs)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
+
+    weights_dir = Path(args.weights_dir)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    best_val = math.inf
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        t0 = time.time()
+        running_loss = 0.0
+        running_p = 0.0
+        running_v = 0.0
+
+        for step, (x, wdl, move_idx, move_prob) in enumerate(train_loader, start=1):
+            x = x.to(device, non_blocking=True)
+            wdl = wdl.to(device, non_blocking=True)
+            move_idx = move_idx.to(device, non_blocking=True)
+            move_prob = move_prob.to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                loss, p_loss, v_loss = compute_loss(
+                    model, x, wdl, move_idx, move_prob, args.value_weight
+                )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+
+            running_loss += loss.item()
+            running_p += p_loss
+            running_v += v_loss
+
+            if step % 100 == 0 or step == len(train_loader):
+                elapsed = time.time() - t0
+                sps = (step * args.batch_size) / max(elapsed, 1e-3)
+                print(
+                    f"Epoch {epoch}/{args.epochs} [{step}/{len(train_loader)}] "
+                    f"loss={running_loss/step:.4f} (p={running_p/step:.4f}, v={running_v/step:.4f}) "
+                    f"{sps:.0f} pos/s"
+                )
+
+        if len(val_ds) > 0:
+            model.eval()
+            val_loss = 0.0
+            val_steps = 0
+            with torch.no_grad():
+                for x, wdl, move_idx, move_prob in val_loader:
+                    x = x.to(device, non_blocking=True)
+                    wdl = wdl.to(device, non_blocking=True)
+                    move_idx = move_idx.to(device, non_blocking=True)
+                    move_prob = move_prob.to(device, non_blocking=True)
+                    with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        loss, _, _ = compute_loss(
+                            model, x, wdl, move_idx, move_prob, args.value_weight
+                        )
+                    val_loss += loss.item()
+                    val_steps += 1
+            avg_val = val_loss / max(1, val_steps)
+            print(f"Epoch {epoch} val_loss={avg_val:.4f}")
+        else:
+            avg_val = running_loss / max(1, len(train_loader))
+
+        if avg_val <= best_val:
+            best_val = avg_val
+            pt_path = weights_dir / f"{args.out_name}.pt"
+            torch.save({"preset": args.preset, "model": model.state_dict()}, pt_path)
+            onnx_path = weights_dir / f"{args.out_name}.onnx"
+            export_model_onnx(model, onnx_path)
+            model.to(device)
+            print(f"Saved best checkpoint -> {pt_path} & {onnx_path}")
+
+
+if __name__ == "__main__":
+    main()
