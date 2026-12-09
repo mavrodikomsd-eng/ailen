@@ -3,6 +3,7 @@ import os
 import subprocess
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -371,18 +372,148 @@ class ArenaState:
 
 
 ARENA = ArenaState()
+_BOT_STATUS_LOCK = threading.Lock()
+_BOT_STATUS_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def _http_get_json(url: str, accept: str = "application/json", timeout: float = 5.0):
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "ailen-arena/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8")
+
+
+def fetch_ailen_bot_status(bot_name: str = "AilenBOT") -> dict:
+    now = time.time()
+    with _BOT_STATUS_LOCK:
+        if _BOT_STATUS_CACHE["data"] is not None and (now - _BOT_STATUS_CACHE["ts"]) < 5.0:
+            return _BOT_STATUS_CACHE["data"]
+
+    out = {
+        "bot": bot_name,
+        "online": False,
+        "playing": False,
+        "playing_id": None,
+        "game_url": None,
+        "tv_url": f"https://lichess.org/@/{bot_name}/tv",
+        "ratings": {},
+        "game": None,
+        "error": None,
+    }
+    try:
+        st_raw = json.loads(_http_get_json(f"https://lichess.org/api/users/status?ids={bot_name}&withGameIds=true"))
+        if st_raw:
+            st = st_raw[0]
+            out["online"] = bool(st.get("online", False))
+            out["playing"] = bool(st.get("playing", False))
+            out["playing_id"] = st.get("playingId")
+
+        user_raw = json.loads(_http_get_json(f"https://lichess.org/api/user/{bot_name}"))
+        perfs = user_raw.get("perfs", {})
+        for k in ("bullet", "blitz", "rapid"):
+            p = perfs.get(k, {})
+            if p.get("games", 0) > 0:
+                out["ratings"][k] = {"rating": p.get("rating"), "games": p.get("games")}
+
+        if out["playing"] and not out["playing_id"]:
+            try:
+                nd_live = _http_get_json(
+                    f"https://lichess.org/api/games/user/{bot_name}?max=1&ongoing=true&pgnInJson=false",
+                    accept="application/x-ndjson",
+                ).strip()
+                if nd_live:
+                    live_obj = json.loads(nd_live.splitlines()[0])
+                    if live_obj.get("id"):
+                        out["playing_id"] = live_obj["id"]
+                        game_obj = live_obj
+            except Exception:
+                pass
+
+        if game_obj is None:
+            if out["playing_id"]:
+                try:
+                    game_obj = json.loads(_http_get_json(f"https://lichess.org/game/export/{out['playing_id']}?pgnInJson=false"))
+                except Exception:
+                    game_obj = {"id": out["playing_id"]}
+            else:
+                nd = _http_get_json(
+                    f"https://lichess.org/api/games/user/{bot_name}?max=1&pgnInJson=false",
+                    accept="application/x-ndjson",
+                ).strip()
+                if nd:
+                    game_obj = json.loads(nd.splitlines()[0])
+
+        if game_obj and game_obj.get("id"):
+            gid = game_obj["id"]
+            out["game_url"] = f"https://lichess.org/{gid}"
+            players = game_obj.get("players", {})
+            w = players.get("white", {})
+            b = players.get("black", {})
+            wn = w.get("user", {}).get("name", "?")
+            bn = b.get("user", {}).get("name", "?")
+            me_white = wn.lower() == bot_name.lower()
+            opp = b if me_white else w
+            opp_name = opp.get("user", {}).get("name", "?")
+            opp_rating = opp.get("rating")
+            winner = game_obj.get("winner")
+            if winner:
+                res = "WIN" if ((winner == "white") == me_white) else "LOSS"
+            elif game_obj.get("status") in ("draw", "stalemate", "repetition", "insufficient", "fifty"):
+                res = "DRAW"
+            else:
+                res = game_obj.get("status", "live")
+            out["game"] = {
+                "id": gid,
+                "color": "white" if me_white else "black",
+                "opponent": opp_name,
+                "opponent_rating": opp_rating,
+                "speed": game_obj.get("speed"),
+                "rated": bool(game_obj.get("rated", False)),
+                "status": game_obj.get("status"),
+                "result": res,
+            }
+    except Exception as exc:
+        out["error"] = str(exc)
+
+    with _BOT_STATUS_LOCK:
+        _BOT_STATUS_CACHE["ts"] = time.time()
+        _BOT_STATUS_CACHE["data"] = out
+    return out
+
+
+def _classify_model(name: str) -> tuple[str, tuple[int, str]]:
+    low = name.lower()
+    if "huge" in low or "large" in low:
+        return "Huge / Large", (0, low)
+    if "medium" in low:
+        # Put newest versions & fp16 first
+        is_fp16 = 0 if "fp16" in low else 1
+        return "Medium (10.5M)", (is_fp16, low)
+    if "small" in low:
+        is_fp16 = 0 if "fp16" in low else 1
+        return "Small (3.2M)", (is_fp16, low)
+    return "Tiny / Эксперименты", (0, low)
 
 
 def list_models() -> list[dict]:
     models = [
-        {"id": "__human__", "label": "Человек (играть мышкой)"},
-        {"id": "__heuristic__", "label": "Heuristic (базовая эвристика без ONNX)"},
+        {"id": "__human__", "label": "Человек (играть мышкой)", "group": "Режимы / База"},
+        {"id": "__heuristic__", "label": "Heuristic (базовая эвристика без ONNX)", "group": "Режимы / База"},
     ]
     if WEIGHTS_DIR.exists():
-        for p in sorted(WEIGHTS_DIR.glob("*.onnx")):
+        group_order = {"Huge / Large": 1, "Medium (10.5M)": 2, "Small (3.2M)": 3, "Tiny / Эксперименты": 4}
+        onnx_items = []
+        for p in WEIGHTS_DIR.glob("*.onnx"):
             rel = f"weights/{p.name}"
             size_mb = p.stat().st_size / (1024 * 1024)
-            models.append({"id": rel, "label": f"{p.name} ({size_mb:.1f} MB)"})
+            grp, sort_key = _classify_model(p.name)
+            # Newer versions higher inside Medium/Small by reversing version part if needed
+            onnx_items.append((group_order.get(grp, 9), sort_key[0], -p.stat().st_mtime, {
+                "id": rel,
+                "label": f"{p.name} ({size_mb:.1f} MB)",
+                "group": grp,
+            }))
+        onnx_items.sort(key=lambda x: (x[0], x[1], x[2]))
+        models.extend(item[3] for item in onnx_items)
     return models
 
 
@@ -411,6 +542,8 @@ class ArenaHandler(BaseHTTPRequestHandler):
             self._send_json({"models": list_models()})
         elif parsed.path == "/api/state":
             self._send_json(ARENA.snapshot())
+        elif parsed.path == "/api/bot_status":
+            self._send_json(fetch_ailen_bot_status())
         else:
             self.send_error(404)
 

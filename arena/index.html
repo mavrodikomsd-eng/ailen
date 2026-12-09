@@ -308,6 +308,25 @@
     </div>
 
     <div class="sidebar">
+      <div class="card" id="botCard">
+        <div class="status-line" style="margin-bottom: 6px;">
+          <strong style="font-size: 14px;">AilenBOT (Lichess)</strong>
+          <span class="badge" id="botBadge">Проверка...</span>
+        </div>
+        <div class="metrics" id="botInfo" style="margin-bottom: 8px; line-height: 1.5;">Загрузка статуса...</div>
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+          <a id="botGameLink" href="https://lichess.org/@/AilenBOT/tv" target="_blank" rel="noopener"
+             style="display: inline-block; padding: 6px 10px; border-radius: 5px; background: var(--accent); color: #fff; text-decoration: none; font-size: 12px; font-weight: 600;">
+            Смотреть партию на Lichess
+          </a>
+          <a href="https://lichess.org/@/AilenBOT" target="_blank" rel="noopener"
+             style="color: var(--muted); font-size: 12px; text-decoration: none;">
+            Профиль
+          </a>
+          <button id="botRefreshBtn" type="button" style="padding: 5px 8px; font-size: 12px; margin-left: auto;">Обновить</button>
+        </div>
+      </div>
+
       <div class="card">
         <h1>Ailen Arena</h1>
         <div class="field">
@@ -583,12 +602,28 @@
       const opts = data.models || [];
       whiteSel.innerHTML = "";
       blackSel.innerHTML = "";
-      for (const m of opts) {
-        whiteSel.add(new Option(m.label, m.id));
-        blackSel.add(new Option(m.label, m.id));
-      }
+
+      const populateSelect = (sel) => {
+        const groups = new Map();
+        for (const m of opts) {
+          const gName = m.group || "Модели";
+          if (!groups.has(gName)) {
+            const og = document.createElement("optgroup");
+            og.label = gName;
+            groups.set(gName, og);
+            sel.appendChild(og);
+          }
+          groups.get(gName).appendChild(new Option(m.label, m.id));
+        }
+      };
+      populateSelect(whiteSel);
+      populateSelect(blackSel);
+
       if (opts.length > 2) {
-        const preferred = opts.find(m => m.id !== "__human__" && m.id !== "__heuristic__" && !m.id.includes("test")) || opts[2];
+        const preferred =
+          opts.find(m => m.id.includes("ailen-medium-v1.4-magnus-fp16")) ||
+          opts.find(m => m.id !== "__human__" && m.id !== "__heuristic__" && !m.id.includes("test")) ||
+          opts[2];
         whiteSel.value = preferred.id;
         blackSel.value = "__heuristic__";
       }
@@ -634,9 +669,68 @@
       if (latestState) renderBoard(latestState);
     });
 
+    const botBadge = document.getElementById("botBadge");
+    const botInfo = document.getElementById("botInfo");
+    const botGameLink = document.getElementById("botGameLink");
+    const botRefreshBtn = document.getElementById("botRefreshBtn");
+
+    async function pollBotStatus() {
+      try {
+        const res = await fetch("/api/bot_status");
+        const d = await res.json();
+        if (d.playing) {
+          botBadge.textContent = "В ПАРТИИ";
+          botBadge.style.background = "#1f5f3a";
+          botBadge.style.color = "#d6ffe4";
+        } else if (d.online) {
+          botBadge.textContent = "ОНЛАЙН (ждёт)";
+          botBadge.style.background = "#4d431b";
+          botBadge.style.color = "#fff0b3";
+        } else {
+          botBadge.textContent = "ОФФЛАЙН";
+          botBadge.style.background = "#282c34";
+          botBadge.style.color = "#9aa1ad";
+        }
+
+        const rParts = [];
+        for (const k of ["bullet", "blitz", "rapid"]) {
+          if (d.ratings && d.ratings[k]) {
+            rParts.push(`${k}: ${d.ratings[k].rating}`);
+          }
+        }
+        const rText = rParts.length ? rParts.join(" · ") : "рейтинг не загружен";
+
+        let gText = "Нет данных о партии";
+        if (d.game) {
+          const g = d.game;
+          const tag = d.playing ? "Сейчас против" : `Последняя (${g.result}):`;
+          const oppR = g.opponent_rating ? ` (${g.opponent_rating})` : "";
+          const mode = g.rated ? "Rated" : "Casual";
+          const side = g.color === "white" ? "Белые" : "Чёрные";
+          gText = `${tag} <b>${g.opponent}${oppR}</b> · ${g.speed || "?"} ${mode} · ${side}`;
+        }
+        if (d.error) gText += ` · Ошибка: ${d.error}`;
+
+        botInfo.innerHTML = `<div>${rText}</div><div>${gText}</div>`;
+        if (d.game_url) {
+          botGameLink.href = d.game_url;
+          botGameLink.textContent = d.playing ? "Открыть живую партию ↗" : "Открыть последнюю партию ↗";
+        } else {
+          botGameLink.href = d.tv_url;
+          botGameLink.textContent = "Открыть AilenBOT TV ↗";
+        }
+      } catch (e) {
+        botBadge.textContent = "Ошибка";
+      }
+    }
+
+    botRefreshBtn.addEventListener("click", pollBotStatus);
+
     loadModels().then(() => {
       poll();
+      pollBotStatus();
       setInterval(poll, 250);
+      setInterval(pollBotStatus, 6000);
     });
   </script>
 </body>

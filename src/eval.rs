@@ -100,7 +100,11 @@ impl OnnxEvaluator {
             let cuda_res = Session::builder(&env)
                 .map_err(|e| e.to_string())
                 .and_then(|b| {
-                    b.with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+                    b.with_execution_providers([ort::ep::CUDA::default()
+                        .with_tf32(true)
+                        .with_conv_max_workspace(true)
+                        .build()
+                        .error_on_failure()])
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|mut b| b.commit_from_file(path_ref).map_err(|e| e.to_string()));

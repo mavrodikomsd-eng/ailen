@@ -124,6 +124,7 @@ pub fn run_uci_loop() {
             }
             "ucinewgame" => {
                 state.pos = Position::startpos();
+                engine.clear();
             }
             "position" => {
                 parse_position(&mut state.pos, &tokens[1..]);

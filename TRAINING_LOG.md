@@ -22,6 +22,8 @@
 | **Разбор `AilenBOT`** | Реальные партии `AilenBOT` на Lichess (`AilenBOT games.pgn` №25–43) + Stockfish (`15K` узлов) | `1,669` (`734` ошибок) | `~45 сек` | `data/fixes_bot/` |
 | **Self-play `Medium v1`** | `selfplay_fix.py` (`10` партий `v1`, `512` узлов) + Stockfish (`15K` узлов) | `1,302` (`535` ошибок) | `~10 мин` | `data/fixes_medium_trial/` |
 | **Эндшпили HQ** | Сложные окончания 4–11 фигур + глубокий Stockfish (`25K` узлов, `MultiPV=3`) | `25,000` | `~3 мин` | `data/endgames_hq/` |
+| **База 5 (HQ2, под `Large`)** | Lichess evals (`min_depth=20`, `--skip 5200000`, 10 шардов) | `2,000,000` | — | `data/lichess_hq2/lichess_0000..0009.bin` |
+| **Magnus стиль** | `385` побед Магнуса Карлсена (`data/magnus/shards`) | `15,804` | — | `data/magnus/shards/` |
 
 ---
 
@@ -38,7 +40,11 @@
 | **`ailen-medium-v1`** | `10,485,332` | `5.31M` (`5.2M` Lichess + `puzzles_sf` + `endgames` + `stockfish_hq` + `fixes_bot`) | 3 эп., `bs=512`, `lr=1e-3`, `BF16` | **3 ч 08 мин** | `~1,400 pos/s` | `2.1470` |
 | **`ailen-medium-v1.1`** | `10,485,332` | `186.6K` (self-play `fixes_medium_trial` + `fixes_bot` + `endgames` + `puzzles_sf` + `witty` + `gm`, `--resume v1`) | 2 эп., `bs=512`, `lr=2e-4`, `BF16` | **~2 мин** | `~3,220 pos/s` | `1.7334` |
 | **`ailen-medium-v1.2`** | `10,485,332` | `188.3K` (`+fixes_bot` №25–43, `--resume v1.1`) | 2 эп., `bs=512`, `lr=1.5e-4`, `BF16` | **~2 мин** | `~2,980 pos/s` | `1.7357` |
-| **`ailen-medium-v1.3`** | `10,485,332` | `138.3K` (чистая смесь: `endgames_hq` + `endgames` + `stockfish_hq` + `puzzles_sf` + `fixes`, без `witty`/`gm`, `--resume v1.2`) | 2 эп., `bs=512`, `lr=1e-4`, `BF16` | **~1.5 мин** | `~3,100 pos/s` | **`1.5135`** |
+| **`ailen-medium-v1.3`** | `10,485,332` | `138.3K` (чистая смесь: `endgames_hq` + `endgames` + `stockfish_hq` + `puzzles_sf` + `fixes`, без `witty`/`gm`, `--resume v1.2`) | 2 эп., `bs=512`, `lr=1e-4`, `BF16` | **~1.5 мин** | `~3,100 pos/s` | `1.5135` |
+| **`ailen-medium-v1.4`** | `10,485,332` | `+1,396` фиксов из поражений/ничьих `v1.3` (`--resume v1.3`) | 2 эп., `bs=512`, `BF16` | **~1.5 мин** | — | **`1.4741`** |
+| **`ailen-medium-v1.4-magnus`** | `10,485,332` | `+15,804` позиций из 385 побед Магнуса Карлсена (`--resume v1.4`) | `BF16`, экспорт `FP16/FP32` | — | — | `1.4785` |
+| **`ailen-transformer-v1`** | `3,140,252` | `2.07M` позиций (`ChessformerNet`, 8 слоёв, 6 голов) | 2 эп., `BF16` | — | — | `2.7688` |
+| **`ailen-small-v4-distill`** | `3,238,316` | `2.08M` (`data/lichess_hq2` + `puzzles_sf` + `endgames_hq` + `stockfish_hq` + `magnus`), онлайн-дистилляция от `medium-v1.4-magnus`, `--resume small-v3` | 2 эп., `bs=512`, `lr=4e-4`, `BF16` | **~16 мин** | **`~4,450 pos/s`** | `2.2391` |
 
 ---
 
@@ -52,4 +58,17 @@
 | `ailen-medium-v1` | Top-1 `83.2%` / Top-3 `97.0%` | `72.5%` | vs SF `2000` (`800` уз.): `0/7/1` (`~1956`) · vs SF `2100` (`2500` уз., до фиксов MCTS): `1/10/1` (`~2100`) |
 | `ailen-medium-v1.1` | Top-1 `86.5%` / Top-3 `97.4%` | `75.0%` | vs SF `2200` (`2500` уз., с LCB/mop-up): `8/0/0` (`100%`) · vs SF `2500`: **`6/1/1` (`81.2%`, `~2755 Elo`)** |
 | `ailen-medium-v1.2` | Top-1 `88.6%` / Top-3 `98.0%` | `75.9%` | — |
-| `ailen-medium-v1.3` | **Top-1 `90.0%` / Top-3 `98.0%`** | **`79.8%`** | vs SF `2650` (`2500` уз.): `1/3/4` (`31.2%`, `~2513 Elo`) |
+| `ailen-medium-v1.3` | Top-1 `90.0%` / Top-3 `98.0%` | `79.8%` | vs SF `2650` (`2500` уз.): `1/3/4` (`31.2%`, `~2513 Elo`) · Турнир #3: `14.5/20` (наравне со `Stockfish-2650`) |
+| `ailen-medium-v1.4` | Top-1 `90.6%` / **Top-3 `98.4%`** | **`80.0%`** | Лучший `val_loss` (`1.4741`) |
+| `ailen-medium-v1.4-magnus` | **Top-1 `91.0%`** / Top-3 `98.3%` | `79.5%` | Рекорд Top-1 тактики; боевая модель на `AilenBOT` (`ailen-medium-v1.4-magnus-fp16.onnx`) |
+| `ailen-transformer-v1` | Top-1 `54.5%` / Top-3 `78.7%` | `66.8%` | Экспериментальный трансформер (`ChessformerNet`) |
+| `ailen-small-v4-distill` | **Top-1 `84.8%`** / Top-3 `96.8%` | **`75.9%`** | +5.0% тактики к `small-v3`; матч vs `medium-v1.4-magnus` @ 300ms: `2.5/6` (`2/1/3`) |
+
+---
+
+## 4. Обновления движка и инфраструктуры (после `v1.3`)
+
+- **Движок (Rust):** добавлены `LCB` выбор корня, `endgame mop-up` (включая бонус за проталкивание пешек к превращению и ранний 50-move decay), адаптивный размер батча по времени (`64 / 128 / 256`), zero-alloc проход по листьям, **Tree Reuse** между ходами, `Eval Cache (tt)` для перестановок и таблицы эндшпиля **Syzygy 3–4–5** (`shakmaty-syzygy`, `290` файлов в `syzygy/`).
+- **Дистилляция (`python/distill.py`):** онлайн-перенос знаний от `ailen-medium-v1.4-magnus` в быструю `ailen-small-v4-distill` в `BF16` с автоэкспортом `.onnx` и `-fp16.onnx`.
+- **Экспорт ONNX (`export_onnx.py`):** смешанный `FP16Wrapper` (тело в FP16, `policy` и `value` головы в FP32, что убрало переполнение `inf` в логитах).
+- **Ailen Arena (`arena/`):** добавлена живая панель **`AilenBOT (Lichess)`** (`/api/bot_status`) с текущим статусом, рейтингами и прямой ссылкой на игру + группировка моделей по категориям.

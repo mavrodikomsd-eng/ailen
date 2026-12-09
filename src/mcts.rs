@@ -119,6 +119,7 @@ impl Node {
 pub struct MctsEngine {
     nodes: Vec<Node>,
     tt: HashMap<u64, (usize, [f32; 3])>,
+    last_root_board: Option<cozy_chess::Board>,
 }
 
 impl Default for MctsEngine {
@@ -132,7 +133,101 @@ impl MctsEngine {
         Self {
             nodes: Vec::with_capacity(65_536),
             tt: HashMap::with_capacity(32_768),
+            last_root_board: None,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.tt.clear();
+        self.last_root_board = None;
+    }
+
+    fn retarget_subtree(&mut self, sub_root: usize) {
+        let mut new_nodes = Vec::with_capacity(self.nodes.len().max(1024));
+        let mut root = self.nodes[sub_root].clone();
+        root.mv = None;
+        root.prior = 1.0;
+        root.virtual_loss = 0;
+        new_nodes.push(root);
+
+        let mut idx = 0usize;
+        while idx < new_nodes.len() {
+            let old_start = new_nodes[idx].children_start;
+            let old_len = new_nodes[idx].children_len;
+            if old_len > 0 && matches!(new_nodes[idx].state, NodeState::Expanded) {
+                let new_start = new_nodes.len();
+                new_nodes[idx].children_start = new_start;
+                for child in &self.nodes[old_start..old_start + old_len] {
+                    let mut c = child.clone();
+                    c.virtual_loss = 0;
+                    new_nodes.push(c);
+                }
+            } else {
+                new_nodes[idx].children_start = 0;
+                new_nodes[idx].children_len = 0;
+            }
+            idx += 1;
+        }
+        self.nodes = new_nodes;
+        self.tt.clear();
+    }
+
+    fn try_reuse_tree(&mut self, root_pos: &Position) -> bool {
+        if self.nodes.is_empty() || root_pos.repetition_count() > 0 {
+            return false;
+        }
+        let Some(prev_board) = self.last_root_board.as_ref() else {
+            return false;
+        };
+        let target_hash = root_pos.board.hash();
+        let mut found: Option<usize> = None;
+
+        if prev_board.hash() == target_hash {
+            found = Some(0);
+        } else if matches!(self.nodes[0].state, NodeState::Expanded) {
+            let c_start = self.nodes[0].children_start;
+            let c_end = c_start + self.nodes[0].children_len;
+            'search: for c_idx in c_start..c_end {
+                let Some(mv1) = self.nodes[c_idx].mv else { continue };
+                let mut b1 = prev_board.clone();
+                b1.play_unchecked(mv1);
+                if b1.hash() == target_hash {
+                    found = Some(c_idx);
+                    break 'search;
+                }
+                if matches!(self.nodes[c_idx].state, NodeState::Expanded) {
+                    let gc_start = self.nodes[c_idx].children_start;
+                    let gc_end = gc_start + self.nodes[c_idx].children_len;
+                    for gc_idx in gc_start..gc_end {
+                        let Some(mv2) = self.nodes[gc_idx].mv else { continue };
+                        let mut b2 = b1.clone();
+                        b2.play_unchecked(mv2);
+                        if b2.hash() == target_hash {
+                            found = Some(gc_idx);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(sub_root) = found else {
+            return false;
+        };
+        if !matches!(self.nodes[sub_root].state, NodeState::Expanded)
+            || self.nodes[sub_root].visits == 0
+        {
+            return false;
+        }
+        if sub_root == 0 {
+            for n in &mut self.nodes {
+                n.virtual_loss = 0;
+            }
+            return true;
+        }
+        self.retarget_subtree(sub_root);
+        true
     }
 
     pub fn search(
@@ -156,11 +251,9 @@ impl MctsEngine {
         syzygy: Option<&SyzygyTables>,
     ) -> SearchResult {
         let start = Instant::now();
-        self.nodes.clear();
-        self.tt.clear();
-
         let legal = root_pos.legal_moves();
         if legal.is_empty() {
+            self.clear();
             return SearchResult {
                 best_move: None,
                 best_move_uci: "0000".to_string(),
@@ -173,19 +266,25 @@ impl MctsEngine {
             };
         }
 
-        // Create and immediately evaluate root
-        self.nodes.push(Node::new(None, false, 1.0));
-        let root_eval = evaluator.evaluate_batch(&[root_pos]);
-        self.expand_node(
-            0,
-            root_pos,
-            &root_eval[0].policy_logits,
-            root_eval[0].wdl,
-            cfg,
-            syzygy,
-        );
-
-        let mut total_evals: u64 = 1;
+        let reused = self.try_reuse_tree(root_pos);
+        let mut total_evals: u64 = if reused {
+            0
+        } else {
+            self.nodes.clear();
+            self.tt.clear();
+            // Create and immediately evaluate root
+            self.nodes.push(Node::new(None, false, 1.0));
+            let root_eval = evaluator.evaluate_batch(&[root_pos]);
+            self.expand_node(
+                0,
+                root_pos,
+                &root_eval[0].policy_logits,
+                root_eval[0].wdl,
+                cfg,
+                syzygy,
+            );
+            1
+        };
         let mut seldepth: usize = 1;
         let max_nodes = limits.max_nodes.unwrap_or(u64::MAX);
         let batch_target = if limits.max_nodes.is_some() {
@@ -315,6 +414,7 @@ impl MctsEngine {
             + usize::from(root_pos.side_to_move() == Color::Black);
         let allow_temp = cfg.opening_temp > 0.0 && ply < cfg.temp_plies;
 
+        self.last_root_board = Some(root_pos.board.clone());
         self.build_result(cfg, allow_temp, total_evals, elapsed_ms, nps, seldepth)
     }
 
@@ -742,7 +842,7 @@ fn apply_endgame_shaping(board: &cozy_chess::Board, raw_val: f32) -> f32 {
             (opp, stm, -1.0f32)
         };
         let lose_non_king = (board.colors(lose_c) & !board.pieces(Piece::King)).len();
-        if lose_non_king <= 2 {
+        if lose_non_king <= 3 {
             let wk = board.king(win_c);
             let lk = board.king(lose_c);
             let df = (lk.file() as i32 as f32 - 3.5).abs();
@@ -752,13 +852,30 @@ fn apply_endgame_shaping(board: &cozy_chess::Board, raw_val: f32) -> f32 {
             let k_dist = ((wk.file() as i32 - lk.file() as i32).abs()
                 + (wk.rank() as i32 - lk.rank() as i32).abs()) as f32;
             let close = (14.0 - k_dist) / 14.0;
-            val += sign * 0.040 * (0.60 * (0.5 * edge + 0.5 * corner) + 0.40 * close);
+            val += sign * 0.055 * (0.60 * (0.5 * edge + 0.5 * corner) + 0.40 * close);
+
+            // Reward advancing passed/winning pawns toward promotion to convert faster.
+            let win_pawns = board.pieces(Piece::Pawn) & board.colors(win_c);
+            if !win_pawns.is_empty() {
+                let mut pawn_push = 0.0f32;
+                for sq in win_pawns {
+                    let adv = if win_c == Color::White {
+                        sq.rank() as i32
+                    } else {
+                        7 - (sq.rank() as i32)
+                    };
+                    let t = (adv as f32 / 6.0).clamp(0.0, 1.0);
+                    pawn_push += t * t;
+                }
+                val += sign * 0.035 * pawn_push.min(1.5);
+            }
         }
     }
 
     let hm = board.halfmove_clock();
-    if hm >= 40 {
-        let decay = 1.0 - ((hm - 40) as f32 / 70.0).clamp(0.0, 0.85);
+    let hm_start = if mat_diff.abs() >= 400 { 24 } else { 40 };
+    if hm >= hm_start {
+        let decay = 1.0 - ((hm - hm_start) as f32 / 75.0).clamp(0.0, 0.85);
         val *= decay;
     }
 

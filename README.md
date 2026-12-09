@@ -19,7 +19,7 @@
 - **Ядро поиска и правил (Rust):** генерация ходов на базе `cozy-chess` (magic bitboards), арена узлов MCTS (PUCT + FPU + Virtual Loss), батчевый инференс на видеокарте через `ort` (ONNX Runtime CUDA / CPU), поддержка дебютных книг **Polyglot `.bin`** и полный стандартный протокол **UCI** (`MultiPV`, `WDL`, `Contempt`, `OpeningTemp`, `WeightsFile`).
 - **Нейросеть (PyTorch → ONNX):** единая параметризуемая архитектура **Dense ResNet + Squeeze-and-Excitation (SE)** с факторизованной Policy-головой (`4168` ходов) и Value-головой (`[Win, Draw, Loss]`).
 - **Полный цикл данных и обучения (Python):** потоковая выгрузка дампа оценок и тактических задач Lichess, разметка PGN/эндшпилей через локальный Stockfish, цикл исправления собственных ошибок (`selfplay_fix.py`), обучение в `BF16` на RTX 4060 / облачных GPU и автоматический экспорт в `.onnx`.
-- **Ailen Arena (Web UI):** локальное веб-приложение для матчей моделей друг против друга и игры мышкой **Человек vs Модель** с живой полосой оценки, WDL, графиком перевеса и автосохранением партий в PGN.
+- **Ailen Arena (Web UI):** локальное веб-приложение для матчей моделей друг против друга, игры мышкой **Человек vs Модель** и живого мониторинга **`AilenBOT` на Lichess** (рейтинг, статус, прямая ссылка на текущую партию).
 
 ---
 
@@ -230,6 +230,6 @@ py -3.12 -u python/eval_elo.py --sf-elo 1500 --games 12 --nodes 400
 ## Результаты и документация
 
 - **[TOURNAMENT.md](TOURNAMENT.md)** — итоги кругового турнира (11 участников, 110 партий): **`ailen-medium-v1.3`** разделил 2–3 места по очкам со **`Stockfish-2650`** (`14.5 / 20`, `72.5%`, ничья `1.0–1.0` в личной встрече, `9.5 / 10` против всех остальных моделей Ailen).
-- **[TRAINING_LOG.md](TRAINING_LOG.md)** — полный журнал сбора датасетов (`5.31M+` позиций), тренировок от `tiny` до `medium-v1.3` (`Top-1: 90.0% / Top-3: 98.0%`) и замеров Elo.
+- **[TRAINING_LOG.md](TRAINING_LOG.md)** — полный журнал сбора датасетов (более `7.3M` позиций, включая чистую базу `depth >= 20` под `Large`), тренировок от `tiny` до **`ailen-medium-v1.4-magnus`** (`Top-1: 91.0% / Top-3: 98.3%`), **`ailen-medium-v1.4`** (`90.6%`, `WDL 80.0%`), экспериментального **`ailen-transformer-v1`** и замеров Elo.
 - **[HF_MODEL_CARD.md](HF_MODEL_CARD.md)** — карточка моделей для Hugging Face Hub: **[huggingface.co/mavrodikom/ailen](https://huggingface.co/mavrodikom/ailen)** (веса `.onnx` / `.pt` и примеры запуска).
 - **Поиск MCTS:** `LCB` выбор корня, `Eval Cache (tt)` для перестановок, `endgame mop-up` и поддержка 3–4–5-фигурных таблиц **Syzygy** (`shakmaty-syzygy`).
