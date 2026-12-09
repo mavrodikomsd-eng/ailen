@@ -11,6 +11,7 @@ AILEN_PRESETS = {
     "medium": {"channels": 192, "blocks": 15, "head_dim": 64},
     "large": {"channels": 256, "blocks": 21, "head_dim": 64},
     "huge": {"channels": 320, "blocks": 31, "head_dim": 64},
+    "transformer": {"arch": "transformer", "d_model": 192, "layers": 8, "heads": 6, "mlp_dim": 512, "head_dim": 64},
 }
 
 
@@ -82,8 +83,16 @@ class AilenNet(nn.Module):
         self.value_fc2 = nn.Linear(128, 3)
 
     @classmethod
-    def from_preset(cls, name: str) -> "AilenNet":
+    def from_preset(cls, name: str) -> nn.Module:
         cfg = AILEN_PRESETS[name]
+        if cfg.get("arch") == "transformer":
+            return ChessformerNet(
+                d_model=cfg["d_model"],
+                layers=cfg["layers"],
+                heads=cfg["heads"],
+                mlp_dim=cfg["mlp_dim"],
+                head_dim=cfg["head_dim"],
+            )
         return cls(channels=cfg["channels"], blocks=cfg["blocks"], head_dim=cfg["head_dim"])
 
     def forward_logits(self, x: torch.Tensor):
@@ -111,6 +120,97 @@ class AilenNet(nn.Module):
         policy_logits = torch.cat([move_logits, underpromo_logits], dim=1)
 
         v = self.value_conv(fused).flatten(1)
+        v = F.silu(self.value_fc1(v))
+        wdl_logits = self.value_fc2(v)
+        return policy_logits, wdl_logits
+
+    def forward(self, x: torch.Tensor):
+        policy_logits, wdl_logits = self.forward_logits(x)
+        wdl_probs = F.softmax(wdl_logits, dim=-1)
+        return policy_logits, wdl_probs
+
+
+class ChessformerBlock(nn.Module):
+    """Pre-LN Transformer block with learnable 64x64 pairwise chess geometry bias."""
+
+    def __init__(self, d_model: int, heads: int, mlp_dim: int):
+        super().__init__()
+        self.heads = heads
+        self.head_dim = d_model // heads
+        self.scale = self.head_dim ** -0.5
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, d_model * 3, bias=False)
+        self.rel_bias = nn.Parameter(torch.zeros(1, heads, 64, 64))
+        self.proj = nn.Linear(d_model, d_model)
+
+        self.norm2 = nn.LayerNorm(d_model)
+        self.fc1 = nn.Linear(d_model, mlp_dim)
+        self.fc2 = nn.Linear(mlp_dim, d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b = x.shape[0]
+        h = self.norm1(x)
+        qkv = self.qkv(h).view(b, 64, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]  # (B, H, 64, D)
+        attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale + self.rel_bias
+        attn = F.softmax(attn, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(b, 64, -1)
+        x = x + self.proj(out)
+
+        h2 = self.norm2(x)
+        x = x + self.fc2(F.silu(self.fc1(h2)))
+        return x
+
+
+class ChessformerNet(nn.Module):
+    """Global-attention Chess Transformer over 64 square tokens, compatible with Ailen ONNX/UCI."""
+
+    def __init__(
+        self,
+        d_model: int = 192,
+        layers: int = 8,
+        heads: int = 6,
+        mlp_dim: int = 512,
+        head_dim: int = 64,
+    ):
+        super().__init__()
+        self.head_dim = head_dim
+        self.scale = head_dim ** -0.5
+
+        self.in_proj = nn.Linear(INPUT_PLANES, d_model)
+        self.pos_embed = nn.Parameter(torch.zeros(1, 64, d_model))
+        nn.init.normal_(self.pos_embed, std=0.02)
+
+        self.blocks = nn.ModuleList([ChessformerBlock(d_model, heads, mlp_dim) for _ in range(layers)])
+        self.norm_out = nn.LayerNorm(d_model)
+
+        self.policy_from = nn.Linear(d_model, head_dim)
+        self.policy_to = nn.Linear(d_model, head_dim)
+        self.underpromo_fc = nn.Linear(d_model, 9)
+
+        self.value_proj = nn.Linear(d_model, 16)
+        self.value_fc1 = nn.Linear(16 * 64, 128)
+        self.value_fc2 = nn.Linear(128, 3)
+
+    def forward_logits(self, x: torch.Tensor):
+        b = x.shape[0]
+        # (B, 20, 8, 8) -> (B, 64, 20)
+        tokens = x.flatten(2).transpose(1, 2)
+        h = self.in_proj(tokens) + self.pos_embed
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.norm_out(h)
+
+        q_from = self.policy_from(h)
+        k_to = self.policy_to(h)
+        move_logits = torch.bmm(q_from, k_to.transpose(1, 2)).reshape(b, 4096) * self.scale
+
+        # Rank 7 in oriented board corresponds to tokens 56..64
+        underpromo_logits = self.underpromo_fc(h[:, 56:64, :]).reshape(b, 72)
+        policy_logits = torch.cat([move_logits, underpromo_logits], dim=1)
+
+        v = F.silu(self.value_proj(h)).reshape(b, 16 * 64)
         v = F.silu(self.value_fc1(v))
         wdl_logits = self.value_fc2(v)
         return policy_logits, wdl_logits

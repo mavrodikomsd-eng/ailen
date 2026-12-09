@@ -7,17 +7,42 @@ from model import AilenNet, AILEN_PRESETS, INPUT_PLANES
 
 
 class FP16Wrapper(nn.Module):
-    """Runs the ResNet+SE trunk in FP16 Tensor Cores while keeping policy/value heads in FP32 to avoid logit overflow."""
+    """Runs the heavy trunk in FP16 Tensor Cores while keeping policy/value heads in FP32 to avoid logit overflow."""
 
     def __init__(self, inner: nn.Module):
         super().__init__()
         self.inner = inner
-        self.inner.stem.half()
-        self.inner.tower.half()
-        self.inner.dense_proj.half()
+        self.is_transformer = hasattr(inner, "blocks") and hasattr(inner, "in_proj")
+        if self.is_transformer:
+            self.inner.in_proj.half()
+            self.inner.pos_embed = nn.Parameter(self.inner.pos_embed.half())
+            self.inner.blocks.half()
+            self.inner.norm_out.half()
+        else:
+            self.inner.stem.half()
+            self.inner.tower.half()
+            self.inner.dense_proj.half()
 
     def forward(self, x: torch.Tensor):
         b = x.shape[0]
+        if self.is_transformer:
+            tokens = x.half().flatten(2).transpose(1, 2)
+            h = self.inner.in_proj(tokens) + self.inner.pos_embed
+            for blk in self.inner.blocks:
+                h = blk(h)
+            h = self.inner.norm_out(h).float()
+
+            q_from = self.inner.policy_from(h)
+            k_to = self.inner.policy_to(h)
+            move_logits = torch.bmm(q_from, k_to.transpose(1, 2)).reshape(b, 4096) * self.inner.scale
+            underpromo_logits = self.inner.underpromo_fc(h[:, 56:64, :]).reshape(b, 72)
+            policy_logits = torch.cat([move_logits, underpromo_logits], dim=1)
+
+            v = torch.nn.functional.silu(self.inner.value_proj(h)).reshape(b, 16 * 64)
+            v = torch.nn.functional.silu(self.inner.value_fc1(v))
+            wdl_probs = torch.softmax(self.inner.value_fc2(v), dim=-1)
+            return policy_logits, wdl_probs
+
         s = self.inner.stem(x.half())
         h = s
         mid_idx = len(self.inner.tower) // 2 - 1
