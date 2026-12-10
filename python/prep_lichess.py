@@ -2,11 +2,13 @@ import argparse
 import io
 import json
 import math
+import time
 from pathlib import Path
 
 import chess
 import numpy as np
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 import zstandard as zstd
 
 from encoding import (
@@ -94,6 +96,69 @@ def parse_lichess_record(obj: dict, min_depth: int, temp: float):
     )
 
 
+class _ResumableHttpStream(io.RawIOBase):
+    """Readable byte stream over HTTP with automatic Range-based reconnects."""
+
+    def __init__(self, url: str, max_retries: int = 20):
+        self.url = url
+        self.max_retries = max_retries
+        self.pos = 0
+        self.resp = None
+        self.eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def _open(self):
+        self._close_resp()
+        headers = {"Range": f"bytes={self.pos}-"} if self.pos > 0 else {}
+        resp = requests.get(self.url, headers=headers, stream=True, timeout=(15, 60))
+        if self.pos > 0 and resp.status_code != 206:
+            resp.close()
+            raise RuntimeError(f"Expected 206 Partial Content for Range resume, got {resp.status_code}")
+        resp.raise_for_status()
+        self.resp = resp
+
+    def _close_resp(self):
+        if self.resp is not None:
+            try:
+                self.resp.close()
+            except Exception:
+                pass
+            self.resp = None
+
+    def readinto(self, b) -> int:
+        if self.eof:
+            return 0
+        buf = memoryview(b).cast("B")
+        retries = 0
+        while True:
+            try:
+                if self.resp is None:
+                    self._open()
+                chunk = self.resp.raw.read(len(buf), decode_content=False)
+                if not chunk:
+                    self.eof = True
+                    self._close_resp()
+                    return 0
+                n = len(chunk)
+                buf[:n] = chunk
+                self.pos += n
+                return n
+            except (requests.RequestException, Urllib3HTTPError, OSError) as exc:
+                self._close_resp()
+                retries += 1
+                if retries > self.max_retries:
+                    raise
+                wait_s = min(15.0, 1.5 * retries)
+                print(f"[stream] reconnect #{retries} at byte {self.pos} after {type(exc).__name__}: {exc}", flush=True)
+                time.sleep(wait_s)
+
+    def close(self):
+        self._close_resp()
+        super().close()
+
+
 def iter_lines(input_path: str | None, url: str):
     dctx = zstd.ZstdDecompressor()
     if input_path:
@@ -103,9 +168,8 @@ def iter_lines(input_path: str | None, url: str):
                 for line in text_stream:
                     yield line
     else:
-        with requests.get(url, stream=True, timeout=(15, 120)) as resp:
-            resp.raise_for_status()
-            with dctx.stream_reader(resp.raw) as reader:
+        with _ResumableHttpStream(url) as raw_stream:
+            with dctx.stream_reader(raw_stream) as reader:
                 text_stream = io.TextIOWrapper(reader, encoding="utf-8")
                 for line in text_stream:
                     yield line

@@ -385,8 +385,11 @@ def _http_get_json(url: str, accept: str = "application/json", timeout: float = 
 def fetch_ailen_bot_status(bot_name: str = "AilenBOT") -> dict:
     now = time.time()
     with _BOT_STATUS_LOCK:
-        if _BOT_STATUS_CACHE["data"] is not None and (now - _BOT_STATUS_CACHE["ts"]) < 5.0:
-            return _BOT_STATUS_CACHE["data"]
+        cached = _BOT_STATUS_CACHE["data"]
+        if cached is not None:
+            ttl = 90.0 if "429" in str(cached.get("error") or "") else 30.0
+            if (now - _BOT_STATUS_CACHE["ts"]) < ttl:
+                return cached
 
     out = {
         "bot": bot_name,
@@ -414,6 +417,7 @@ def fetch_ailen_bot_status(bot_name: str = "AilenBOT") -> dict:
             if p.get("games", 0) > 0:
                 out["ratings"][k] = {"rating": p.get("rating"), "games": p.get("games")}
 
+        game_obj = None
         if out["playing"] and not out["playing_id"]:
             try:
                 nd_live = _http_get_json(
@@ -473,6 +477,12 @@ def fetch_ailen_bot_status(bot_name: str = "AilenBOT") -> dict:
             }
     except Exception as exc:
         out["error"] = str(exc)
+        with _BOT_STATUS_LOCK:
+            prev = _BOT_STATUS_CACHE["data"]
+            if prev:
+                out["ratings"] = prev.get("ratings") or out["ratings"]
+                out["game"] = prev.get("game") or out["game"]
+                out["game_url"] = prev.get("game_url") or out["game_url"]
 
     with _BOT_STATUS_LOCK:
         _BOT_STATUS_CACHE["ts"] = time.time()

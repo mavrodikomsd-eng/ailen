@@ -28,6 +28,9 @@
 | **GM Clean стиль** | Победы `MagnusCarlsen`, `Hikaru`, `Firouzja2003` (фильтр `<= 30 cp` от Stockfish) | `7,839` | — | `data/gm_clean/` |
 | **Разбор `AilenBOT` #2** | Партии `AilenBOT` №44–69 + ошибки vs Stockfish `2700` | `1,976` | — | `data/fixes_bot2/`, `data/fixes_sf2700/` |
 | **Magnus стиль** | `385` побед Магнуса Карлсена (`data/magnus/shards`) | `15,804` | — | `data/magnus/shards/` |
+| **База 7 (HQ4)** | Lichess evals (`min_depth=20`, `--skip 6000000`, 18 шардов) | `+3,500,000` | `~26 мин` | `data/lichess_hq4/lichess_0000..0017.bin` |
+| **Эндшпили HQ3** | Сложные окончания 4–11 фигур + Stockfish (`8K` узлов, `MultiPV=4`) | `50,000` | `~5.5 мин` | `data/endgames_hq3/` |
+| **Stockfish HQ2** | Миттельшпильные позиции + Stockfish (`8K` узлов, `MultiPV=4`) | `30,000` | `~3 мин` | `data/stockfish_hq2/` |
 
 ---
 
@@ -51,6 +54,10 @@
 | **`ailen-small-v4-distill`** | `3,238,316` | `2.08M` (`data/lichess_hq2` + `puzzles_sf` + `endgames_hq` + `stockfish_hq` + `magnus`), онлайн-дистилляция от `medium-v1.4-magnus`, `--resume small-v3` | 2 эп., `bs=512`, `lr=4e-4`, `BF16` | **~16 мин** | **`~4,450 pos/s`** | `2.2391` |
 | **`ailen-medium-v2`** | `10,485,332` | `6.54M` с нуля (`lichess_hq2` + `lichess_hq3` + `puzzles` + `puzzles_sf` + `stockfish_hq` + `endgames_hq/hq2`) | 2 эп., `bs=512`, `lr=1.2e-3`, `BF16` | **~62 мин** | **`~3,464 pos/s`** | `2.0599` |
 | **`ailen-medium-v2.1`** | `10,485,332` | `149.8K` (`puzzles_sf` + `stockfish_hq` + `endgames_hq/hq2` + `gm_clean` + `fixes_bot2` + `fixes_sf2700`, `--resume v2`) | 2 эп., `bs=512`, `lr=1.5e-4`, `BF16` | **~1.5 мин** | **`~3,089 pos/s`** | **`1.5208`** |
+| **`ailen-large-v1`** | `25,736,268` | `10.12M` (`lichess_hq2/hq3/hq4` + `puzzles` + `puzzles_sf` + `stockfish_hq/hq2` + `endgames_hq/hq2/hq3`) | 2 эп., `bs=512`, `lr=1e-3`, `BF16` | **3 ч 20 мин** | `~1,671 pos/s` | `2.0586` |
+| **`ailen-large-v1.1`** | `25,736,268` | `229.8K` (`puzzles_sf` + `stockfish_hq/hq2` + `endgames_hq/hq2/hq3` + `gm_clean` + `fixes_bot2` + `fixes_sf2700`, `--resume large-v1`) | 2 эп., `bs=512`, `lr=1.5e-4`, `BF16` | **~4.5 мин** | `~1,675 pos/s` | `1.5704` |
+| **`ailen-medium-v3`** | `10,485,332` | `4.13M` (`lichess_hq4` + `puzzles` + `puzzles_sf` + `stockfish_hq/hq2` + `endgames_hq/hq2/hq3` + `gm_clean` + `fixes`), онлайн-дистилляция от `large-v1.1`, `--resume medium-v2.1` | 1 эп., `bs=512`, `lr=2.5e-4`, `alpha=0.65`, `T=1.5`, `BF16` | **~32 мин** | **`~2,095 pos/s`** | `2.0500` |
+| **`ailen-medium-v3.1`** | `10,485,332` | `229.8K` Stage 2 догон (`--resume medium-v3`) | 2 эп., `bs=512`, `lr=1e-4`, `BF16` | **~2.5 мин** | `~3,232 pos/s` | `1.5721` |
 
 ---
 
@@ -70,7 +77,10 @@
 | `ailen-transformer-v1` | Top-1 `54.5%` / Top-3 `78.7%` | `66.8%` | Экспериментальный трансформер (`ChessformerNet`) |
 | `ailen-small-v4-distill` | **Top-1 `84.8%`** / Top-3 `96.8%` | **`75.9%`** | +5.0% тактики к `small-v3`; матч vs `medium-v1.4-magnus` @ 300ms: `2.5/6` (`2/1/3`) |
 | `ailen-medium-v2` | Top-1 `87.1%` / Top-3 `98.0%` | `75.2%` | Новая база с нуля (`depth >= 20`): на `puzzles_0001` `83.4%` Top-1 и **`93.0%` WDL** (+6.1% к `v1.4-magnus`) |
-| **`ailen-medium-v2.1`** | Top-1 `88.6%` / **Top-3 `98.4%`** | `76.8%` | **Победа в матче vs `v1.4-magnus` (`4.5/8`: `4W 1D 3L`); новая боевая модель `AilenBOT`** |
+| **`ailen-medium-v2.1`** | Top-1 `88.6%` / **Top-3 `98.4%`** | `76.8%` | Победа в матче vs `v1.4-magnus` (`4.5/8`); vs `SF 2650` (`2500` уз.): `1/2/5` (`25.0%`, `~2459 Elo`) |
+| **`ailen-large-v1.1`** | Top-1 `90.0%` / Top-3 `98.5%` | `77.8%` | Учитель для дистилляции (`25.7M`); на `puzzles_0001`: `85.3%` Top-1 / `93.9%` WDL |
+| **`ailen-medium-v3`** | Top-1 `88.6%` / **Top-3 `98.6%`** | `77.5%` | **vs `SF 2650` (`2500` уз.): `3/1/4` (`43.8%`, `~2606 Elo`)** · vs `v1.4-magnus`: `4.5/8` · **`97.4%` WDL** на `puzzles_0001`; новая боевая модель `AilenBOT` |
+| `ailen-medium-v3.1` | Top-1 `89.6%` / Top-3 `98.4%` | `77.3%` | Эксперимент Stage 2 поверх дистилляции: `86.7%` Top-1 на `puzzles_0001`, но `~2513 Elo` vs `SF 2650` (`2/1/5`) |
 
 ---
 
