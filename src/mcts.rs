@@ -10,7 +10,7 @@ use rand::Rng;
 
 use crate::eval::{BatchEvalOutput, Evaluator};
 use crate::move_map::{move_to_policy_index, move_to_uci, POLICY_SIZE};
-use crate::position::Position;
+use crate::position::{Position, TENSOR_SIZE};
 use crate::syzygy::{SyzygyTables, TbOutcome};
 
 #[derive(Clone, Debug)]
@@ -382,100 +382,130 @@ impl MctsEngine {
             + usize::from(root_pos.side_to_move() == Color::Black);
         let allow_temp = cfg.opening_temp > 0.0 && ply < cfg.temp_plies;
 
-        while total_evals < max_nodes && !stop_flag.load(Ordering::Relaxed) {
+        let should_stop = |engine: &MctsEngine, evals: u64| -> bool {
+            if evals >= max_nodes || stop_flag.load(Ordering::Relaxed) {
+                return true;
+            }
             if let Some(ms) = limits.max_time_ms {
                 let elapsed = start.elapsed().as_millis() as u64;
                 if elapsed >= ms {
-                    break;
+                    return true;
                 }
                 if limits.max_nodes.is_none()
                     && !allow_temp
-                    && total_evals >= 512
+                    && evals >= 512
                     && elapsed >= (ms * 45 / 100)
-                    && self.should_stop_early_lcb()
+                    && engine.should_stop_early_lcb()
                 {
-                    break;
+                    return true;
                 }
             }
+            false
+        };
 
-            let cur_batch = if self.nodes.len() < 128 {
+        let mut collect_into = |engine: &mut MctsEngine,
+                            leaves: &mut [PendingLeaf],
+                            mut planes_buf: Option<&mut Vec<f32>>,
+                            total_evals_ref: &mut u64,
+                            seldepth_ref: &mut usize,
+                            in_flight_evals: u64|
+         -> usize {
+            let cur_batch = if engine.nodes.len() < 128 {
                 batch_target.min(32)
-            } else if self.nodes.len() < 512 {
+            } else if engine.nodes.len() < 512 {
                 batch_target.min(64)
             } else {
                 batch_target
             };
 
-            pending_len = 0;
+            let mut len = 0usize;
             pending_set.clear();
-
-            // Collect up to `cur_batch` leaves via PUCT + Virtual Loss
             let max_attempts = cur_batch * 2;
             for _ in 0..max_attempts {
-                if pending_len >= cur_batch || total_evals + (pending_len as u64) >= max_nodes {
+                if len >= cur_batch || *total_evals_ref + in_flight_evals + (len as u64) >= max_nodes {
                     break;
                 }
 
-                let slot = &mut pending[pending_len];
-                let leaf_idx = self.select_leaf_into(root_pos, cfg, &mut slot.pos, &mut slot.path);
-                seldepth = seldepth.max(slot.path.len());
+                let slot = &mut leaves[len];
+                let leaf_idx = engine.select_leaf_into(root_pos, cfg, &mut slot.pos, &mut slot.path);
+                *seldepth_ref = (*seldepth_ref).max(slot.path.len());
 
-                match self.nodes[leaf_idx].state {
+                match engine.nodes[leaf_idx].state {
                     NodeState::Terminal(val_parent, wdl_node) => {
-                        self.backup_path(&pending[pending_len].path, val_parent, wdl_node, false);
-                        total_evals += 1;
+                        engine.backup_path(&leaves[len].path, val_parent, wdl_node, false);
+                        *total_evals_ref += 1;
                     }
                     NodeState::Unexpanded => {
                         if pending_set.contains(&leaf_idx) {
-                            self.remove_virtual_loss(&pending[pending_len].path);
-                            if pending_len >= (cur_batch / 2).max(1) {
+                            engine.remove_virtual_loss(&leaves[len].path);
+                            if len >= (cur_batch / 2).max(1) {
                                 break;
                             }
                             continue;
                         }
-                        let slot = &pending[pending_len];
-                        if slot.pos.repetition_count() == 0 && slot.pos.board.halfmove_clock() < 60 {
-                            let h = slot.pos.board.hash();
-                            let tt_entry = self.tt[(h as usize) & TT_MASK];
-                            if tt_entry.gen_tag == self.tt_gen
+                        let slot_ro = &leaves[len];
+                        if slot_ro.pos.repetition_count() == 0 && slot_ro.pos.board.halfmove_clock() < 60 {
+                            let h = slot_ro.pos.board.hash();
+                            let tt_entry = engine.tt[(h as usize) & TT_MASK];
+                            if tt_entry.gen_tag == engine.tt_gen
                                 && tt_entry.hash == h
                                 && (tt_entry.offset as usize) + (tt_entry.len as usize)
-                                    <= self.tt_priors.len()
+                                    <= engine.tt_priors.len()
                             {
-                                let val_parent = self.expand_from_cache(
+                                let val_parent = engine.expand_from_cache(
                                     leaf_idx,
-                                    &pending[pending_len].pos,
+                                    &leaves[len].pos,
                                     tt_entry,
                                     cfg,
                                 );
-                                self.backup_path(
-                                    &pending[pending_len].path,
+                                engine.backup_path(
+                                    &leaves[len].path,
                                     val_parent,
                                     tt_entry.wdl,
                                     true,
                                 );
-                                total_evals += 1;
+                                *total_evals_ref += 1;
                                 continue;
                             }
                         }
+                        if let Some(pbuf) = planes_buf.as_deref_mut() {
+                            let offset = len * TENSOR_SIZE;
+                            if pbuf.len() < offset + TENSOR_SIZE {
+                                pbuf.resize(offset + TENSOR_SIZE, 0.0);
+                            }
+                            let dst: &mut [f32; TENSOR_SIZE] = (&mut pbuf[offset..offset + TENSOR_SIZE])
+                                .try_into()
+                                .expect("exact tensor slice");
+                            leaves[len].pos.to_planes(dst);
+                        }
                         pending_set.insert(leaf_idx);
-                        pending[pending_len].node_idx = leaf_idx;
-                        pending_len += 1;
+                        leaves[len].node_idx = leaf_idx;
+                        len += 1;
                     }
                     NodeState::Expanded => {
-                        self.remove_virtual_loss(&pending[pending_len].path);
+                        engine.remove_virtual_loss(&leaves[len].path);
                         break;
                     }
                 }
             }
+            len
+        };
 
+        while !should_stop(self, total_evals) {
+            pending_len = collect_into(
+                self,
+                &mut pending,
+                None,
+                &mut total_evals,
+                &mut seldepth,
+                0,
+            );
             if pending_len == 0 {
                 if total_evals >= max_nodes {
                     break;
                 }
                 continue;
             }
-
             let pos_refs: Vec<&Position> = pending[..pending_len].iter().map(|p| &p.pos).collect();
             evaluator.evaluate_batch_flat(&pos_refs, &mut eval_out);
 

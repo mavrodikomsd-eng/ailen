@@ -26,6 +26,14 @@ pub struct BatchEvalOutput {
 pub trait Evaluator: Send + Sync {
     fn evaluate_batch(&self, positions: &[&Position]) -> Vec<EvalOutput>;
 
+    fn supports_preencoded(&self) -> bool {
+        false
+    }
+
+    fn evaluate_preencoded(&self, _flat_planes: &[f32], _batch: usize, _out: &mut BatchEvalOutput) {
+        unreachable!("evaluate_preencoded called on evaluator that does not support it");
+    }
+
     fn evaluate_batch_flat(&self, positions: &[&Position], out: &mut BatchEvalOutput) {
         let evals = self.evaluate_batch(positions);
         out.policy_logits.clear();
@@ -213,6 +221,43 @@ impl Evaluator for OnnxEvaluator {
             });
         }
         results
+    }
+
+    fn supports_preencoded(&self) -> bool {
+        true
+    }
+
+    fn evaluate_preencoded(&self, flat_planes: &[f32], batch: usize, out: &mut BatchEvalOutput) {
+        out.policy_logits.clear();
+        out.wdl.clear();
+        if batch == 0 {
+            return;
+        }
+        let needed = batch * TENSOR_SIZE;
+        let mut guard = self.state.lock().expect("ORT session mutex poisoned");
+        let input_tensor =
+            TensorRef::from_array_view(([batch, INPUT_PLANES, 8, 8], &flat_planes[..needed]))
+                .expect("valid input tensor shape");
+
+        let outputs = guard
+            .session
+            .run(ort::inputs!["board_planes" => input_tensor])
+            .expect("ONNX inference failed");
+
+        let (_, policy_data) = outputs["policy_logits"]
+            .try_extract_tensor::<f32>()
+            .expect("policy_logits must be f32 tensor");
+        let (_, wdl_data) = outputs["wdl_probs"]
+            .try_extract_tensor::<f32>()
+            .expect("wdl_probs must be f32 tensor");
+
+        out.policy_logits
+            .extend_from_slice(&policy_data[..batch * POLICY_SIZE]);
+        out.wdl.reserve(batch);
+        for i in 0..batch {
+            let w = i * 3;
+            out.wdl.push([wdl_data[w], wdl_data[w + 1], wdl_data[w + 2]]);
+        }
     }
 
     fn evaluate_batch_flat(&self, positions: &[&Position], out: &mut BatchEvalOutput) {
