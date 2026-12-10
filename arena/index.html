@@ -291,6 +291,85 @@
       border-radius: 4px;
     }
 
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .tab-btn {
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      background: #181b20;
+      color: var(--muted);
+      border-radius: 6px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .hidden { display: none !important; }
+
+    .games-list {
+      max-height: 170px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: #14161a;
+      margin: 8px 0;
+    }
+    .game-item {
+      padding: 7px 9px;
+      border-bottom: 1px solid #232730;
+      font-size: 12px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      align-items: center;
+    }
+    .game-item:hover { background: #222630; }
+    .game-item.active { background: #26334a; }
+    .game-item:last-child { border-bottom: none; }
+
+    textarea.pgn-input {
+      width: 100%;
+      height: 68px;
+      background: #14161a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 6px 8px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 11px;
+      resize: vertical;
+    }
+
+    .an-move {
+      cursor: pointer;
+      padding: 1px 4px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+    .an-move:hover { background: #2a2f3a; }
+    .an-move.active { background: var(--accent); color: #fff; }
+    .tag-inaccuracy { color: #f0c05a; }
+    .tag-mistake { color: #e88a3c; }
+    .tag-blunder { color: #ef5350; font-weight: 700; }
+    .tag-best { color: #7cd47c; }
+    .pv-line {
+      font-size: 12px;
+      font-family: ui-monospace, Consolas, monospace;
+      padding: 4px 6px;
+      border-radius: 4px;
+      background: #14161a;
+      margin-top: 4px;
+      color: #d6dce6;
+    }
+
     @media (max-width: 920px) {
       .layout { grid-template-columns: 1fr; }
       .board { width: min(90vw, 440px); height: min(90vw, 440px); }
@@ -311,7 +390,13 @@
       <div class="card" id="botCard">
         <div class="status-line" style="margin-bottom: 6px;">
           <strong style="font-size: 14px;">AilenBOT (Lichess)</strong>
-          <span class="badge" id="botBadge">Проверка...</span>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <label style="display:flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);cursor:pointer;" title="Отключи, чтобы Арена не слала запросы на lichess.org">
+              <input type="checkbox" id="botMonitorToggle" checked />
+              Мониторинг
+            </label>
+            <span class="badge" id="botBadge">Проверка...</span>
+          </div>
         </div>
         <div class="metrics" id="botInfo" style="margin-bottom: 8px; line-height: 1.5;">Загрузка статуса...</div>
         <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
@@ -327,6 +412,12 @@
         </div>
       </div>
 
+      <div class="tabs">
+        <button class="tab-btn active" id="tabPlayBtn" type="button">Игра / Матчи</button>
+        <button class="tab-btn" id="tabAnalyzeBtn" type="button">Анализ партии</button>
+      </div>
+
+      <div id="playPanel">
       <div class="card">
         <h1>Ailen Arena</h1>
         <div class="field">
@@ -384,6 +475,78 @@
 
       <div class="card">
         <div class="moves-box" id="movesBox"></div>
+      </div>
+      </div>
+
+      <div id="analyzePanel" class="hidden">
+        <div class="card">
+          <h1>Анализатор партий</h1>
+          <div style="display:grid;grid-template-columns:120px 1fr auto;gap:8px;align-items:end;margin-bottom:8px;">
+            <div class="field" style="margin:0;">
+              <label for="anPlatform">Платформа</label>
+              <select id="anPlatform">
+                <option value="chesscom">Chess.com</option>
+                <option value="lichess">Lichess</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="anUsername">Ник игрока</label>
+              <input type="text" id="anUsername" placeholder="Например: Hikaru или AilenBOT" />
+            </div>
+            <button id="anFetchBtn" type="button" style="height:34px;padding:0 12px;">Найти</button>
+          </div>
+          <div class="metrics" id="anFetchStatus">Введи ник на Chess.com / Lichess или вставь PGN ниже</div>
+          <div class="games-list hidden" id="anGamesList"></div>
+
+          <div class="field" style="margin-top:8px;">
+            <label for="anPgnInput">PGN партии</label>
+            <textarea id="anPgnInput" class="pgn-input" placeholder="[Event ...] 1. e4 e5 ..."></textarea>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 125px;gap:8px;margin-bottom:8px;">
+            <div class="field" style="margin:0;">
+              <label for="anModel">Модель анализа</label>
+              <select id="anModel"></select>
+            </div>
+            <div class="field" style="margin:0;">
+              <label for="anSpeed">Время / ход</label>
+              <select id="anSpeed">
+                <option value="350">0.35с Быстро</option>
+                <option value="700" selected>0.7с Точно</option>
+                <option value="1500">1.5с Глубоко</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="buttons">
+            <button class="primary" id="anStartBtn" type="button">Разобрать</button>
+            <button id="anStopBtn" type="button">Стоп</button>
+            <button id="anFlipBtn" type="button" title="Перевернуть доску">⇅</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="status-line">
+            <span id="anProgressText">Готов к разбору</span>
+            <span class="badge" id="anAccBadge">W: - · B: -</span>
+          </div>
+          <div class="metrics" id="anSummaryLine">Неточности / Ошибки / Зевки появятся после старта</div>
+          <div id="anPvContainer" style="margin-top:6px;"></div>
+        </div>
+
+        <div class="card">
+          <canvas id="anEvalChart" width="460" height="76"></canvas>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <button id="anFirstBtn" type="button" style="flex:1;padding:5px;">|&lt;</button>
+            <button id="anPrevBtn" type="button" style="flex:1;padding:5px;">&lt;</button>
+            <button id="anNextBtn" type="button" style="flex:1;padding:5px;">&gt;</button>
+            <button id="anLastBtn" type="button" style="flex:1;padding:5px;">&gt;|</button>
+          </div>
+          <div class="moves-box" id="anMovesBox" style="height:190px;"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -619,9 +782,30 @@
       populateSelect(whiteSel);
       populateSelect(blackSel);
 
+      const anModelSel = document.getElementById("anModel");
+      anModelSel.innerHTML = "";
+      const anGroups = new Map();
+      for (const m of opts) {
+        if (m.id === "__human__" || m.id === "__heuristic__") continue;
+        const gName = m.group || "Модели";
+        if (!anGroups.has(gName)) {
+          const og = document.createElement("optgroup");
+          og.label = gName;
+          anGroups.set(gName, og);
+          anModelSel.appendChild(og);
+        }
+        anGroups.get(gName).appendChild(new Option(m.label, m.id));
+      }
+      const bestAn =
+        opts.find(m => m.id.includes("ailen-large-v1.1-fp16")) ||
+        opts.find(m => m.id.includes("ailen-medium-v3.2-fp16")) ||
+        opts.find(m => m.id !== "__human__" && m.id !== "__heuristic__");
+      if (bestAn) anModelSel.value = bestAn.id;
+
       if (opts.length > 2) {
         const preferred =
-          opts.find(m => m.id.includes("ailen-medium-v1.4-magnus-fp16")) ||
+          opts.find(m => m.id.includes("ailen-medium-v3.2-fp16")) ||
+          opts.find(m => m.id.includes("ailen-medium-v3-fp16")) ||
           opts.find(m => m.id !== "__human__" && m.id !== "__heuristic__" && !m.id.includes("test")) ||
           opts[2];
         whiteSel.value = preferred.id;
@@ -673,8 +857,27 @@
     const botInfo = document.getElementById("botInfo");
     const botGameLink = document.getElementById("botGameLink");
     const botRefreshBtn = document.getElementById("botRefreshBtn");
+    const botMonitorToggle = document.getElementById("botMonitorToggle");
 
-    async function pollBotStatus() {
+    botMonitorToggle.checked = localStorage.getItem("ailen_bot_monitor") !== "0";
+    botMonitorToggle.addEventListener("change", () => {
+      localStorage.setItem("ailen_bot_monitor", botMonitorToggle.checked ? "1" : "0");
+      if (botMonitorToggle.checked) {
+        pollBotStatus(true);
+      } else {
+        botBadge.textContent = "ПАУЗА";
+        botBadge.style.background = "#282c34";
+        botBadge.style.color = "#9aa1ad";
+      }
+    });
+
+    async function pollBotStatus(force = false) {
+      if (!force && !botMonitorToggle.checked) {
+        botBadge.textContent = "ПАУЗА";
+        botBadge.style.background = "#282c34";
+        botBadge.style.color = "#9aa1ad";
+        return;
+      }
       try {
         const res = await fetch("/api/bot_status");
         const d = await res.json();
@@ -724,13 +927,253 @@
       }
     }
 
-    botRefreshBtn.addEventListener("click", pollBotStatus);
+    botRefreshBtn.addEventListener("click", () => pollBotStatus(true));
+
+    // --- Tabs & Game Analyzer ---
+    let activeTab = "play";
+    let anState = null;
+    let anSelectedPly = 0;
+
+    const tabPlayBtn = document.getElementById("tabPlayBtn");
+    const tabAnalyzeBtn = document.getElementById("tabAnalyzeBtn");
+    const playPanel = document.getElementById("playPanel");
+    const analyzePanel = document.getElementById("analyzePanel");
+
+    function setTab(tab) {
+      activeTab = tab;
+      tabPlayBtn.classList.toggle("active", tab === "play");
+      tabAnalyzeBtn.classList.toggle("active", tab === "analyze");
+      playPanel.classList.toggle("hidden", tab !== "play");
+      analyzePanel.classList.toggle("hidden", tab !== "analyze");
+      if (tab === "play" && latestState) {
+        renderBoard(latestState);
+        renderEval(latestState);
+      } else if (tab === "analyze" && anState && anState.plies && anState.plies.length) {
+        renderAnalyzePly(anSelectedPly);
+      }
+    }
+    tabPlayBtn.addEventListener("click", () => setTab("play"));
+    tabAnalyzeBtn.addEventListener("click", () => setTab("analyze"));
+
+    function fmtScoreWhite(cpWhite, mateWhite) {
+      if (mateWhite !== null && mateWhite !== undefined) {
+        return (mateWhite > 0 ? "+M" : "-M") + Math.abs(mateWhite);
+      }
+      const p = cpWhite / 100;
+      return (p >= 0 ? "+" : "") + p.toFixed(2);
+    }
+
+    function drawAnChart(plies, activePly) {
+      const c = document.getElementById("anEvalChart");
+      const ctx = c.getContext("2d");
+      ctx.clearRect(0, 0, c.width, c.height);
+      const mid = c.height / 2;
+      ctx.strokeStyle = "#2d323b";
+      ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(c.width, mid); ctx.stroke();
+      if (!plies || plies.length < 2) return;
+
+      ctx.strokeStyle = "#4c8bf5";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      plies.forEach((p, idx) => {
+        const x = (idx / Math.max(1, plies.length - 1)) * c.width;
+        const clamped = Math.max(-600, Math.min(600, p.cp_white));
+        const y = mid - (clamped / 600) * (mid - 6);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      const ax = (activePly / Math.max(1, plies.length - 1)) * c.width;
+      ctx.strokeStyle = "#f6f669";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(ax, 0); ctx.lineTo(ax, c.height); ctx.stroke();
+    }
+
+    function renderAnalyzePly(plyIdx) {
+      if (!anState || !anState.plies || !anState.plies.length) return;
+      anSelectedPly = Math.max(0, Math.min(anState.plies.length - 1, plyIdx));
+      const p = anState.plies[anSelectedPly];
+      if (activeTab === "analyze") {
+        renderBoard({
+          fen: p.fen,
+          last_from: p.last_from,
+          last_to: p.last_to,
+          human_turn: false,
+          legal_moves: [],
+        });
+        const wPct = Math.max(4, Math.min(96, Math.round((p.win_prob_white || 0.5) * 100)));
+        document.getElementById("evalBarFill").style.height = `${wPct}%`;
+        document.getElementById("evalBarLabel").textContent = fmtScoreWhite(p.cp_white, p.mate_white);
+      }
+      drawAnChart(anState.plies, anSelectedPly);
+
+      const pvBox = document.getElementById("anPvContainer");
+      let pvHtml = "";
+      if (p.tag && p.tag !== "best" && p.tag !== "good" && p.best_before_san) {
+        const tagLabel = p.tag === "blunder" ? "Зевок ??" : (p.tag === "mistake" ? "Ошибка ?" : "Неточность ?!");
+        pvHtml += `<div class="pv-line" style="border-left:3px solid #ef5350;"><b>${tagLabel}</b> (${p.san}, -${p.win_loss}%): лучше было <b>${p.best_before_san}</b></div>`;
+      }
+      const lines = p.top_lines || [];
+      if (lines.length) {
+        pvHtml += lines.map((ln, idx) =>
+          `<div class="pv-line"><b>#${idx + 1} [${fmtScoreWhite(ln.cp_white, ln.mate_white)}]</b> ${(ln.pv_san || []).join(" ")}</div>`
+        ).join("");
+      }
+      pvBox.innerHTML = pvHtml;
+
+      document.querySelectorAll("#anMovesBox .an-move").forEach(el => {
+        el.classList.toggle("active", Number(el.dataset.ply) === anSelectedPly);
+      });
+    }
+
+    function renderAnalyzeState(st) {
+      anState = st;
+      const prog = document.getElementById("anProgressText");
+      const acc = document.getElementById("anAccBadge");
+      const sumLine = document.getElementById("anSummaryLine");
+
+      if (st.error) {
+        prog.textContent = `Ошибка: ${st.error}`;
+      } else if (st.running) {
+        prog.textContent = `Анализ: ${st.done} / ${st.total} (${st.white} vs ${st.black})`;
+      } else if (st.total > 0) {
+        prog.textContent = `Готово: ${st.white} vs ${st.black} (${st.result})`;
+      } else {
+        prog.textContent = "Готов к разбору";
+      }
+
+      const aw = st.accuracy_white != null ? `${st.accuracy_white}%` : "-";
+      const ab = st.accuracy_black != null ? `${st.accuracy_black}%` : "-";
+      acc.textContent = `W: ${aw} · B: ${ab}`;
+
+      const sw = (st.summary && st.summary.white) || {};
+      const sb = (st.summary && st.summary.black) || {};
+      if (st.total > 0) {
+        sumLine.textContent =
+          `Белые: ?! ${sw.inaccuracy || 0} / ? ${sw.mistake || 0} / ?? ${sw.blunder || 0} · ` +
+          `Чёрные: ?! ${sb.inaccuracy || 0} / ? ${sb.mistake || 0} / ?? ${sb.blunder || 0}`;
+      }
+
+      const box = document.getElementById("anMovesBox");
+      const plies = st.plies || [];
+      let html = "";
+      for (let i = 1; i < plies.length; i += 2) {
+        const num = Math.floor((i - 1) / 2) + 1;
+        const w = plies[i];
+        const b = plies[i + 1];
+        const tagCls = (t) => t === "blunder" ? "tag-blunder" : (t === "mistake" ? "tag-mistake" : (t === "inaccuracy" ? "tag-inaccuracy" : (t === "best" ? "tag-best" : "")));
+        const tagSym = (t) => t === "blunder" ? "??" : (t === "mistake" ? "?" : (t === "inaccuracy" ? "?!" : ""));
+        html += `<span class="move-pair"><span class="move-num">${num}.</span> `;
+        html += `<span class="an-move ${tagCls(w.tag)}" data-ply="${w.ply}">${w.san}${tagSym(w.tag)}</span> `;
+        if (b) {
+          html += `<span class="an-move ${tagCls(b.tag)}" data-ply="${b.ply}">${b.san}${tagSym(b.tag)}</span>`;
+        }
+        html += `</span>`;
+      }
+      box.innerHTML = html || "<span class='move-num'>Ходы появятся после запуска анализа</span>";
+      box.querySelectorAll(".an-move").forEach(el => {
+        el.addEventListener("click", () => renderAnalyzePly(Number(el.dataset.ply)));
+      });
+
+      document.getElementById("anStartBtn").disabled = !!st.running;
+      document.getElementById("anStopBtn").disabled = !st.running;
+
+      if (plies.length) {
+        if (st.running && anSelectedPly === plies.length - 2) anSelectedPly = plies.length - 1;
+        renderAnalyzePly(anSelectedPly);
+      }
+    }
+
+    document.getElementById("anFetchBtn").addEventListener("click", async () => {
+      const platform = document.getElementById("anPlatform").value;
+      const username = document.getElementById("anUsername").value.trim();
+      const statusEl = document.getElementById("anFetchStatus");
+      const listEl = document.getElementById("anGamesList");
+      if (!username) { statusEl.textContent = "Введи ник игрока"; return; }
+      statusEl.textContent = "Загружаю партии...";
+      listEl.classList.add("hidden");
+      try {
+        const res = await fetch(`/api/player_games?platform=${encodeURIComponent(platform)}&username=${encodeURIComponent(username)}&limit=15`);
+        const data = await res.json();
+        if (data.error) { statusEl.textContent = data.error; return; }
+        const games = data.games || [];
+        if (!games.length) { statusEl.textContent = "Партии не найдены"; return; }
+        statusEl.textContent = `Найдено ${games.length} партий (нажми на нужную):`;
+        listEl.innerHTML = "";
+        games.forEach((g) => {
+          const item = document.createElement("div");
+          item.className = "game-item";
+          const wr = g.white_rating ? `(${g.white_rating})` : "";
+          const br = g.black_rating ? `(${g.black_rating})` : "";
+          item.innerHTML = `<span><b>${g.white}</b>${wr} vs <b>${g.black}</b>${br}</span><span class="badge">${g.result} · ${g.speed}</span>`;
+          item.addEventListener("click", () => {
+            listEl.querySelectorAll(".game-item").forEach(x => x.classList.remove("active"));
+            item.classList.add("active");
+            document.getElementById("anPgnInput").value = g.pgn || "";
+          });
+          listEl.appendChild(item);
+        });
+        listEl.classList.remove("hidden");
+      } catch (e) {
+        statusEl.textContent = "Ошибка загрузки списка партий";
+      }
+    });
+
+    document.getElementById("anStartBtn").addEventListener("click", async () => {
+      const pgn = document.getElementById("anPgnInput").value.trim();
+      if (!pgn) return;
+      anSelectedPly = 0;
+      const res = await fetch("/api/analyze/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pgn,
+          model: document.getElementById("anModel").value,
+          movetime_ms: Number(document.getElementById("anSpeed").value),
+          batch_size: 64,
+        }),
+      });
+      renderAnalyzeState(await res.json());
+    });
+
+    document.getElementById("anStopBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/analyze/stop", { method: "POST" });
+      renderAnalyzeState(await res.json());
+    });
+    document.getElementById("anFlipBtn").addEventListener("click", () => {
+      flipped = !flipped;
+      if (anState && anState.plies && anState.plies.length) renderAnalyzePly(anSelectedPly);
+    });
+    document.getElementById("anFirstBtn").addEventListener("click", () => renderAnalyzePly(0));
+    document.getElementById("anPrevBtn").addEventListener("click", () => renderAnalyzePly(anSelectedPly - 1));
+    document.getElementById("anNextBtn").addEventListener("click", () => renderAnalyzePly(anSelectedPly + 1));
+    document.getElementById("anLastBtn").addEventListener("click", () => renderAnalyzePly((anState?.plies?.length || 1) - 1));
+
+    document.addEventListener("keydown", (e) => {
+      if (activeTab !== "analyze" || e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+      if (e.key === "ArrowLeft") renderAnalyzePly(anSelectedPly - 1);
+      if (e.key === "ArrowRight") renderAnalyzePly(anSelectedPly + 1);
+    });
+
+    async function pollAnalyze() {
+      if (activeTab !== "analyze" && (!anState || !anState.running)) return;
+      try {
+        const res = await fetch("/api/analyze/state");
+        const st = await res.json();
+        if (st.total > 0 || st.error) renderAnalyzeState(st);
+      } catch (e) {}
+    }
 
     loadModels().then(() => {
       poll();
-      pollBotStatus();
-      setInterval(poll, 250);
-      setInterval(pollBotStatus, 6000);
+      if (botMonitorToggle.checked) {
+        pollBotStatus();
+      } else {
+        botBadge.textContent = "ПАУЗА";
+      }
+      setInterval(() => { if (activeTab === "play") poll(); }, 250);
+      setInterval(pollAnalyze, 400);
+      setInterval(() => pollBotStatus(false), 10000);
     });
   </script>
 </body>

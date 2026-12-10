@@ -1,12 +1,15 @@
+import io
 import json
+import math
 import os
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import chess
 import chess.pgn
@@ -53,7 +56,7 @@ class UciEngineClient:
                 break
         return lines
 
-    def configure(self, weights: str, batch_size: int, opening_temp: int):
+    def configure(self, weights: str, batch_size: int, opening_temp: int, multipv: int = 1):
         with self.lock:
             if weights == "__heuristic__":
                 self._send("setoption name WeightsFile value <empty>")
@@ -61,53 +64,94 @@ class UciEngineClient:
                 self._send(f"setoption name WeightsFile value {weights}")
             self._send(f"setoption name BatchSize value {batch_size}")
             self._send(f"setoption name OpeningTemp value {opening_temp}")
-            self._send("setoption name MultiPV value 1")
+            self._send(f"setoption name MultiPV value {max(1, multipv)}")
             self._send("isready")
             self._read_until("readyok")
 
-    def search(self, fen: str, uci_moves: list[str], nodes: int) -> dict:
+    def search(self, fen: str, uci_moves: list[str], nodes: int | None = None, movetime_ms: int | None = None) -> dict:
         with self.lock:
             if uci_moves:
                 self._send(f"position startpos moves {' '.join(uci_moves)}")
             else:
                 self._send(f"position fen {fen}")
-            self._send(f"go nodes {nodes}")
+            if movetime_ms is not None:
+                self._send(f"go movetime {int(movetime_ms)}")
+            else:
+                self._send(f"go nodes {int(nodes or 128)}")
 
             lines = self._read_until("bestmove")
             bestmove = None
             cp = 0
+            mate_in = None
             wdl = [333, 334, 333]
             nps = 0
             pv = []
+            multipv_lines: dict[int, dict] = {}
             for line in lines:
                 parts = line.split()
                 if not parts:
                     continue
                 if parts[0] == "info" and "score" in parts:
+                    mpv = 1
+                    if "multipv" in parts:
+                        idx = parts.index("multipv")
+                        if idx + 1 < len(parts):
+                            mpv = int(parts[idx + 1])
+
+                    line_cp = 0
+                    line_mate = None
                     if "cp" in parts:
                         idx = parts.index("cp")
                         if idx + 1 < len(parts):
-                            cp = int(parts[idx + 1])
+                            line_cp = int(parts[idx + 1])
+                    elif "mate" in parts:
+                        idx = parts.index("mate")
+                        if idx + 1 < len(parts):
+                            line_mate = int(parts[idx + 1])
+                            line_cp = (30000 - abs(line_mate) * 100) * (1 if line_mate > 0 else -1)
+
+                    line_wdl = [333, 334, 333]
                     if "wdl" in parts:
                         idx = parts.index("wdl")
                         if idx + 3 < len(parts):
-                            wdl = [int(parts[idx + 1]), int(parts[idx + 2]), int(parts[idx + 3])]
+                            line_wdl = [int(parts[idx + 1]), int(parts[idx + 2]), int(parts[idx + 3])]
+
+                    line_nps = nps
                     if "nps" in parts:
                         idx = parts.index("nps")
                         if idx + 1 < len(parts):
-                            nps = int(parts[idx + 1])
+                            line_nps = int(parts[idx + 1])
+
+                    line_pv = []
                     if "pv" in parts:
                         idx = parts.index("pv")
-                        pv = parts[idx + 1 :]
+                        line_pv = parts[idx + 1 :]
+
+                    multipv_lines[mpv] = {
+                        "multipv": mpv,
+                        "cp": line_cp,
+                        "mate": line_mate,
+                        "wdl": line_wdl,
+                        "pv": line_pv,
+                    }
+                    if mpv == 1:
+                        cp = line_cp
+                        mate_in = line_mate
+                        wdl = line_wdl
+                        nps = line_nps
+                        pv = line_pv
                 elif parts[0] == "bestmove" and len(parts) >= 2:
                     bestmove = parts[1]
 
+            ordered_lines = [multipv_lines[k] for k in sorted(multipv_lines)]
             return {
                 "bestmove": bestmove,
                 "cp": cp,
+                "mate": mate_in,
                 "wdl": wdl,
                 "nps": nps,
                 "pv": pv,
+                "lines": ordered_lines,
             }
 
     def close(self):
@@ -379,7 +423,345 @@ _BOT_STATUS_CACHE: dict = {"ts": 0.0, "data": None}
 def _http_get_json(url: str, accept: str = "application/json", timeout: float = 5.0):
     req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "ailen-arena/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8")
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def fetch_player_games(platform: str, username: str, limit: int = 15) -> dict:
+    user = username.strip()
+    if not user:
+        return {"error": "Укажи ник игрока", "games": []}
+
+    platform = platform.lower().strip()
+    try:
+        if platform == "chesscom":
+            arch_raw = _http_get_json(
+                f"https://api.chess.com/pub/player/{quote(user.lower())}/games/archives",
+                timeout=12.0,
+            )
+            archives = json.loads(arch_raw).get("archives") or []
+            if not archives:
+                return {"platform": "chesscom", "username": user, "games": [], "error": "У игрока нет архивов партий"}
+            collected = []
+            for arch_url in reversed(archives[-2:]):
+                m_raw = _http_get_json(arch_url, timeout=12.0)
+                m_games = json.loads(m_raw).get("games") or []
+                for g in reversed(m_games):
+                    if not g.get("pgn"):
+                        continue
+                    w = g.get("white") or {}
+                    b = g.get("black") or {}
+                    w_res = w.get("result", "")
+                    b_res = b.get("result", "")
+                    res_str = "1-0" if w_res == "win" else ("0-1" if b_res == "win" else "1/2-1/2")
+                    collected.append({
+                        "id": str(g.get("uuid") or g.get("url", "").split("/")[-1]),
+                        "url": g.get("url", ""),
+                        "white": w.get("username", "?"),
+                        "black": b.get("username", "?"),
+                        "white_rating": w.get("rating"),
+                        "black_rating": b.get("rating"),
+                        "result": res_str,
+                        "speed": g.get("time_class", "?"),
+                        "time_control": g.get("time_control", ""),
+                        "rated": bool(g.get("rated", False)),
+                        "end_time": g.get("end_time", 0),
+                        "pgn": g.get("pgn", ""),
+                    })
+                    if len(collected) >= limit:
+                        break
+                if len(collected) >= limit:
+                    break
+            return {"platform": "chesscom", "username": user, "games": collected}
+
+        elif platform == "lichess":
+            raw = _http_get_json(
+                f"https://lichess.org/api/games/user/{quote(user)}?max={limit}&pgnInJson=true&clocks=false&evals=false",
+                accept="application/x-ndjson",
+                timeout=12.0,
+            )
+            collected = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                g = json.loads(line)
+                if not g.get("pgn"):
+                    continue
+                players = g.get("players") or {}
+                w = players.get("white") or {}
+                b = players.get("black") or {}
+                winner = g.get("winner")
+                res_str = "1-0" if winner == "white" else ("0-1" if winner == "black" else "1/2-1/2")
+                clk = g.get("clock") or {}
+                tc = f"{clk.get('initial', 0) // 60}+{clk.get('increment', 0)}" if clk else ""
+                collected.append({
+                    "id": g.get("id", ""),
+                    "url": f"https://lichess.org/{g.get('id', '')}",
+                    "white": (w.get("user") or {}).get("name") or f"AI {w.get('aiLevel', '?')}",
+                    "black": (b.get("user") or {}).get("name") or f"AI {b.get('aiLevel', '?')}",
+                    "white_rating": w.get("rating"),
+                    "black_rating": b.get("rating"),
+                    "result": res_str,
+                    "speed": g.get("speed", "?"),
+                    "time_control": tc,
+                    "rated": bool(g.get("rated", False)),
+                    "end_time": int((g.get("lastMoveAt") or g.get("createdAt") or 0) // 1000),
+                    "pgn": g.get("pgn", ""),
+                })
+            return {"platform": "lichess", "username": user, "games": collected}
+        return {"error": f"Неизвестная платформа: {platform}", "games": []}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {"error": f"Игрок «{user}» не найден на {platform}", "games": []}
+        if exc.code == 429:
+            return {"error": f"{platform} временно ограничил запросы (429), попробуй через пару минут", "games": []}
+        return {"error": f"HTTP {exc.code} при загрузке с {platform}", "games": []}
+    except Exception as exc:
+        return {"error": f"Ошибка сети: {exc}", "games": []}
+
+
+def _win_prob_white(cp_white: int) -> float:
+    return 1.0 / (1.0 + math.exp(-0.00368208 * max(-1500, min(1500, cp_white))))
+
+
+def _classify_move(win_loss: float, is_best: bool) -> str:
+    if is_best or win_loss <= 0.015:
+        return "best"
+    if win_loss <= 0.045:
+        return "good"
+    if win_loss <= 0.095:
+        return "inaccuracy"
+    if win_loss <= 0.185:
+        return "mistake"
+    return "blunder"
+
+
+def _pv_to_san(board: chess.Board, uci_pv: list[str], max_moves: int = 6) -> list[str]:
+    tmp = board.copy(stack=False)
+    out = []
+    for u in uci_pv[:max_moves]:
+        try:
+            mv = chess.Move.from_uci(u)
+            if mv not in tmp.legal_moves:
+                break
+            out.append(tmp.san(mv))
+            tmp.push(mv)
+        except Exception:
+            break
+    return out
+
+
+class GameAnalyzer:
+    """Background PGN analyzer using Ailen UCI engine with MultiPV and move classification."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = False
+        self.stop_event = threading.Event()
+        self.worker: threading.Thread | None = None
+        self.state: dict = {
+            "running": False,
+            "done": 0,
+            "total": 0,
+            "model": "",
+            "white": "",
+            "black": "",
+            "result": "*",
+            "accuracy_white": None,
+            "accuracy_black": None,
+            "summary": {"white": {}, "black": {}},
+            "plies": [],
+            "error": "",
+        }
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return json.loads(json.dumps(self.state))
+
+    def stop(self):
+        self.stop_event.set()
+        if self.worker and self.worker.is_alive():
+            self.worker.join(timeout=2)
+        with self.lock:
+            self.running = False
+            self.state["running"] = False
+
+    def start(self, pgn_text: str, model: str, movetime_ms: int = 600, batch_size: int = 64):
+        self.stop()
+        game = chess.pgn.read_game(io.StringIO(pgn_text.strip()))
+        if game is None:
+            with self.lock:
+                self.state["error"] = "Не удалось прочитать PGN"
+                self.state["running"] = False
+            return
+
+        board = game.board()
+        moves = list(game.mainline_moves())
+        if not moves:
+            with self.lock:
+                self.state["error"] = "В PGN нет ходов"
+                self.state["running"] = False
+            return
+
+        self.stop_event.clear()
+        with self.lock:
+            self.running = True
+            self.state = {
+                "running": True,
+                "done": 0,
+                "total": len(moves) + 1,
+                "model": model,
+                "white": game.headers.get("White", "White"),
+                "black": game.headers.get("Black", "Black"),
+                "result": game.headers.get("Result", "*"),
+                "accuracy_white": None,
+                "accuracy_black": None,
+                "summary": {
+                    "white": {"best": 0, "good": 0, "inaccuracy": 0, "mistake": 0, "blunder": 0},
+                    "black": {"best": 0, "good": 0, "inaccuracy": 0, "mistake": 0, "blunder": 0},
+                },
+                "plies": [],
+                "error": "",
+            }
+
+        self.worker = threading.Thread(
+            target=self._run,
+            args=(board.fen(), [m.uci() for m in moves], model, max(100, min(5000, movetime_ms)), batch_size),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def _run(self, start_fen: str, uci_moves: list[str], model: str, movetime_ms: int, batch_size: int):
+        eng = None
+        try:
+            eng = UciEngineClient(ENGINE_PATH)
+            eng.configure(model, batch_size=batch_size, opening_temp=0, multipv=3)
+
+            board = chess.Board(start_fen)
+            history_uci: list[str] = []
+            prev_eval = None
+            w_losses: list[float] = []
+            b_losses: list[float] = []
+
+            for ply in range(len(uci_moves) + 1):
+                if self.stop_event.is_set():
+                    break
+
+                is_start = (start_fen == chess.STARTING_FEN)
+                res = eng.search(
+                    fen=start_fen if not is_start else board.fen(),
+                    uci_moves=history_uci if is_start else [],
+                    movetime_ms=movetime_ms,
+                )
+
+                sign = 1 if board.turn == chess.WHITE else -1
+                cp_white = res["cp"] * sign
+                mate_white = (res["mate"] * sign) if res.get("mate") is not None else None
+                raw_wdl = res["wdl"]
+                wdl_white = raw_wdl if board.turn == chess.WHITE else [raw_wdl[2], raw_wdl[1], raw_wdl[0]]
+                win_prob_w = _win_prob_white(cp_white)
+
+                best_uci = res["bestmove"] or ""
+                best_san = ""
+                if best_uci:
+                    try:
+                        bm = chess.Move.from_uci(best_uci)
+                        if bm in board.legal_moves:
+                            best_san = board.san(bm)
+                    except Exception:
+                        pass
+
+                top_lines = []
+                for ln in res.get("lines", [])[:3]:
+                    ln_cp = ln["cp"] * sign
+                    ln_mate = (ln["mate"] * sign) if ln.get("mate") is not None else None
+                    top_lines.append({
+                        "cp_white": ln_cp,
+                        "mate_white": ln_mate,
+                        "pv_san": _pv_to_san(board, ln.get("pv", []), max_moves=5),
+                    })
+
+                entry = {
+                    "ply": ply,
+                    "fen": board.fen(),
+                    "san": None,
+                    "uci": None,
+                    "last_from": None,
+                    "last_to": None,
+                    "mover": None,
+                    "cp_white": cp_white,
+                    "mate_white": mate_white,
+                    "wdl_white": wdl_white,
+                    "win_prob_white": round(win_prob_w, 4),
+                    "best_uci": best_uci,
+                    "best_san": best_san,
+                    "pv_san": _pv_to_san(board, res.get("pv", []), max_moves=6),
+                    "top_lines": top_lines,
+                    "tag": None,
+                    "win_loss": 0.0,
+                    "best_before_san": None,
+                    "best_before_uci": None,
+                }
+
+                if ply > 0 and prev_eval is not None:
+                    played_uci = uci_moves[ply - 1]
+                    entry["uci"] = played_uci
+                    entry["san"] = prev_eval["played_san"]
+                    entry["last_from"] = played_uci[:2]
+                    entry["last_to"] = played_uci[2:4]
+                    mover = prev_eval["mover"]
+                    entry["mover"] = mover
+                    entry["best_before_san"] = prev_eval["best_san"]
+                    entry["best_before_uci"] = prev_eval["best_uci"]
+
+                    if mover == "white":
+                        w_loss = max(0.0, prev_eval["win_prob_white"] - win_prob_w)
+                        w_losses.append(w_loss)
+                    else:
+                        w_loss = max(0.0, (1.0 - prev_eval["win_prob_white"]) - (1.0 - win_prob_w))
+                        b_losses.append(w_loss)
+
+                    tag = _classify_move(w_loss, played_uci == prev_eval["best_uci"])
+                    entry["tag"] = tag
+                    entry["win_loss"] = round(w_loss * 100.0, 1)
+
+                with self.lock:
+                    self.state["plies"].append(entry)
+                    self.state["done"] = ply + 1
+                    if entry["tag"] and entry["mover"]:
+                        self.state["summary"][entry["mover"]][entry["tag"]] += 1
+                    if w_losses:
+                        avg_w = sum(w_losses) / len(w_losses)
+                        self.state["accuracy_white"] = round(max(0.0, min(100.0, 103.1668 * math.exp(-4.35 * avg_w) - 3.1668)), 1)
+                    if b_losses:
+                        avg_b = sum(b_losses) / len(b_losses)
+                        self.state["accuracy_black"] = round(max(0.0, min(100.0, 103.1668 * math.exp(-4.35 * avg_b) - 3.1668)), 1)
+
+                if ply < len(uci_moves):
+                    mv = chess.Move.from_uci(uci_moves[ply])
+                    played_san = board.san(mv)
+                    mover_str = "white" if board.turn == chess.WHITE else "black"
+                    prev_eval = {
+                        "win_prob_white": win_prob_w,
+                        "best_uci": best_uci,
+                        "best_san": best_san,
+                        "played_san": played_san,
+                        "mover": mover_str,
+                    }
+                    history_uci.append(uci_moves[ply])
+                    board.push(mv)
+        except Exception as exc:
+            with self.lock:
+                self.state["error"] = str(exc)
+        finally:
+            if eng is not None:
+                eng.close()
+            with self.lock:
+                self.running = False
+                self.state["running"] = False
+
+
+ANALYZER = GameAnalyzer()
 
 
 def fetch_ailen_bot_status(bot_name: str = "AilenBOT") -> dict:
@@ -554,6 +936,14 @@ class ArenaHandler(BaseHTTPRequestHandler):
             self._send_json(ARENA.snapshot())
         elif parsed.path == "/api/bot_status":
             self._send_json(fetch_ailen_bot_status())
+        elif parsed.path == "/api/player_games":
+            qs = parse_qs(parsed.query)
+            platform = (qs.get("platform") or ["chesscom"])[0]
+            username = (qs.get("username") or [""])[0]
+            limit = int((qs.get("limit") or ["15"])[0])
+            self._send_json(fetch_player_games(platform, username, limit=max(1, min(30, limit))))
+        elif parsed.path == "/api/analyze/state":
+            self._send_json(ANALYZER.snapshot())
         else:
             self.send_error(404)
 
@@ -585,6 +975,17 @@ class ArenaHandler(BaseHTTPRequestHandler):
                 self._send_json(ARENA.snapshot())
             else:
                 self._send_json({"error": msg}, code=400)
+        elif parsed.path == "/api/analyze/start":
+            ANALYZER.start(
+                pgn_text=payload.get("pgn", ""),
+                model=payload.get("model", "weights/ailen-medium-v3.2-fp16.onnx"),
+                movetime_ms=int(payload.get("movetime_ms", 600)),
+                batch_size=int(payload.get("batch_size", 64)),
+            )
+            self._send_json(ANALYZER.snapshot())
+        elif parsed.path == "/api/analyze/stop":
+            ANALYZER.stop()
+            self._send_json(ANALYZER.snapshot())
         else:
             self.send_error(404)
 
