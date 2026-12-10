@@ -431,30 +431,137 @@ fn parse_go_limits(args: &[&str], stm: Color, fullmove: u16) -> SearchLimits {
         i += 1;
     }
 
-    // Simple time allocation when wtime/btime is given without movetime/nodes
+    // Adaptive time allocation when wtime/btime is given without movetime/nodes
     if limits.max_time_ms.is_none() && limits.max_nodes.is_none() {
-        let (rem, inc) = match stm {
-            Color::White => (wtime, winc),
-            Color::Black => (btime, binc),
+        let (rem, opp, inc) = match stm {
+            Color::White => (wtime, btime, winc),
+            Color::Black => (btime, wtime, binc),
         };
         if let Some(ms) = rem {
-            let safe_ms = ms.saturating_sub(250).max(40);
-            let mut alloc = if ms < 15_000 {
-                (ms / 25) + (inc / 2)
-            } else {
-                let divisor = movestogo.unwrap_or(24).max(8);
-                (ms / divisor) + (inc * 2 / 3)
-            };
-            if fullmove <= 5 {
-                alloc = alloc.min(1200);
-            } else {
-                alloc = alloc.min((ms / 14).max(120)).min(4500);
-            }
-            limits.max_time_ms = Some(alloc.clamp(40, safe_ms));
+            limits.max_time_ms = Some(allocate_move_time_ms(ms, opp, inc, movestogo, fullmove));
         } else if args.is_empty() {
             limits.max_nodes = Some(800);
         }
     }
 
     limits
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TimeRegime {
+    Bullet,
+    Blitz,
+    RapidPlus,
+}
+
+fn classify_time_regime(rem_ms: u64, opp_ms: Option<u64>, inc_ms: u64) -> TimeRegime {
+    let max_clock = rem_ms.max(opp_ms.unwrap_or(0));
+    if max_clock < 90_000 && inc_ms < 2_000 {
+        TimeRegime::Bullet
+    } else if max_clock < 300_000 && (max_clock + inc_ms * 30) < 360_000 {
+        TimeRegime::Blitz
+    } else {
+        TimeRegime::RapidPlus
+    }
+}
+
+/// Computes adaptive move time in ms using clock comparison, increment, control speed, and move phase.
+fn allocate_move_time_ms(
+    rem_ms: u64,
+    opp_ms: Option<u64>,
+    inc_ms: u64,
+    movestogo: Option<u64>,
+    fullmove: u16,
+) -> u64 {
+    let safe_ms = rem_ms.saturating_sub(250).max(40);
+    if rem_ms < 3_000 && inc_ms == 0 {
+        return (rem_ms / 18).clamp(40, safe_ms);
+    }
+
+    let regime = classify_time_regime(rem_ms, opp_ms, inc_ms);
+    let divisor = movestogo
+        .unwrap_or(match regime {
+            TimeRegime::Bullet => 26,
+            TimeRegime::Blitz => 22,
+            TimeRegime::RapidPlus => 18,
+        })
+        .max(8);
+
+    let inc_share = if rem_ms < 15_000 {
+        inc_ms * 55 / 100
+    } else {
+        inc_ms * 70 / 100
+    };
+
+    let mut alloc = (rem_ms / divisor) + inc_share;
+
+    // Compare against opponent's clock: push deeper with time advantage, speed up when behind
+    if let Some(opp) = opp_ms.filter(|&v| v > 0) {
+        if rem_ms > opp * 4 / 3 && rem_ms > 15_000 {
+            alloc = alloc * 5 / 4;
+        } else if rem_ms * 10 < opp * 7 {
+            alloc = alloc * 3 / 4;
+        }
+    }
+
+    let phase_cap = if fullmove <= 5 {
+        match regime {
+            TimeRegime::Bullet => 750,
+            TimeRegime::Blitz => 1_200,
+            TimeRegime::RapidPlus => 1_500,
+        }
+    } else if fullmove <= 12 {
+        match regime {
+            TimeRegime::Bullet => 2_200,
+            TimeRegime::Blitz => 4_500,
+            TimeRegime::RapidPlus => 5_000,
+        }
+    } else {
+        match regime {
+            TimeRegime::Bullet => 3_200,
+            TimeRegime::Blitz => {
+                if opp_ms.is_some_and(|opp| rem_ms > opp * 4 / 3) && rem_ms > 45_000 {
+                    6_500
+                } else {
+                    5_000
+                }
+            }
+            TimeRegime::RapidPlus => {
+                if rem_ms >= 240_000 {
+                    14_000
+                } else if rem_ms >= 90_000 {
+                    9_000
+                } else {
+                    5_500
+                }
+            }
+        }
+    };
+
+    let hard_share_cap = (rem_ms / 10).max(120 + inc_share);
+    alloc = alloc.min(phase_cap).min(hard_share_cap);
+    alloc.clamp(40, safe_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_time_respects_regimes_and_opponent_clock() {
+        // Bullet 1+0: fast cap
+        let bullet = allocate_move_time_ms(60_000, Some(60_000), 0, None, 20);
+        assert!(bullet <= 3_200 && bullet >= 1_500);
+
+        // Rapid 8+3: starts capped at ~4-5s in early middlegame, scales up later
+        let rapid_early = allocate_move_time_ms(480_000, Some(480_000), 3_000, None, 10);
+        assert_eq!(rapid_early, 5_000);
+        let rapid_deep = allocate_move_time_ms(450_000, Some(200_000), 3_000, None, 25);
+        assert_eq!(rapid_deep, 14_000);
+
+        // Blitz behind vs ahead on clock
+        let blitz_ahead = allocate_move_time_ms(120_000, Some(60_000), 0, None, 20);
+        let blitz_behind = allocate_move_time_ms(60_000, Some(120_000), 0, None, 20);
+        assert!(blitz_ahead > blitz_behind);
+    }
 }
