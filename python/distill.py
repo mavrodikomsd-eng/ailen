@@ -120,13 +120,20 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    print(f"Device: {device} (bf16={use_bf16})")
+    use_channels_last = device.type == "cuda" and args.preset != "transformer"
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+    print(f"Device: {device} (bf16={use_bf16}, channels_last={use_channels_last})")
 
     t_ckpt = torch.load(args.teacher, map_location="cpu", weights_only=True)
     t_preset = t_ckpt.get("preset", "medium")
     teacher = AilenNet.from_preset(t_preset)
     teacher.load_state_dict(t_ckpt["model"])
-    teacher.eval().to(device)
+    if use_channels_last and t_preset != "transformer":
+        teacher.eval().to(device, memory_format=torch.channels_last)
+    else:
+        teacher.eval().to(device)
     for p in teacher.parameters():
         p.requires_grad_(False)
     print(f"Teacher loaded: {args.teacher} (preset={t_preset})")
@@ -138,7 +145,10 @@ def main():
         print(f"Student warm-started from {args.resume} (preset={args.preset})")
     else:
         print(f"Student initialized from scratch (preset={args.preset})")
-    student.to(device)
+    if use_channels_last:
+        student.to(device, memory_format=torch.channels_last)
+    else:
+        student.to(device)
 
     train_loader = DataLoader(
         train_ds,
@@ -157,7 +167,7 @@ def main():
         pin_memory=(device.type == "cuda"),
     )
 
-    optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=1e-4, fused=(device.type == "cuda"))
     total_steps = max(1, len(train_loader) * args.epochs)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
 
@@ -173,7 +183,7 @@ def main():
         seen = 0
 
         for step, (x, wdl, move_idx, move_prob) in enumerate(train_loader, start=1):
-            x = x.to(device, non_blocking=True)
+            x = x.to(device, non_blocking=True, memory_format=torch.channels_last if use_channels_last else torch.contiguous_format)
             wdl = wdl.to(device, non_blocking=True)
             move_idx = move_idx.to(device, non_blocking=True)
             move_prob = move_prob.to(device, non_blocking=True)
@@ -207,7 +217,7 @@ def main():
         val_n = 0
         with torch.no_grad():
             for x, wdl, move_idx, move_prob in val_loader:
-                x = x.to(device, non_blocking=True)
+                x = x.to(device, non_blocking=True, memory_format=torch.channels_last if use_channels_last else torch.contiguous_format)
                 wdl = wdl.to(device, non_blocking=True)
                 move_idx = move_idx.to(device, non_blocking=True)
                 move_prob = move_prob.to(device, non_blocking=True)

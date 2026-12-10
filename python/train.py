@@ -135,14 +135,21 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    print(f"Device: {device} (bf16={use_bf16})")
+    use_channels_last = device.type == "cuda" and args.preset != "transformer"
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+    print(f"Device: {device} (bf16={use_bf16}, channels_last={use_channels_last})")
 
     model = AilenNet.from_preset(args.preset)
     if args.resume:
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt["model"])
         print(f"Resumed weights from {args.resume}")
-    model.to(device)
+    if use_channels_last:
+        model.to(device, memory_format=torch.channels_last)
+    else:
+        model.to(device)
 
     train_loader = DataLoader(
         train_ds,
@@ -161,7 +168,7 @@ def main():
         pin_memory=(device.type == "cuda"),
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, fused=(device.type == "cuda"))
     total_steps = max(1, len(train_loader) * args.epochs)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
 
@@ -177,7 +184,7 @@ def main():
         running_v = 0.0
 
         for step, (x, wdl, move_idx, move_prob) in enumerate(train_loader, start=1):
-            x = x.to(device, non_blocking=True)
+            x = x.to(device, non_blocking=True, memory_format=torch.channels_last if use_channels_last else torch.contiguous_format)
             wdl = wdl.to(device, non_blocking=True)
             move_idx = move_idx.to(device, non_blocking=True)
             move_prob = move_prob.to(device, non_blocking=True)
@@ -211,7 +218,7 @@ def main():
             val_steps = 0
             with torch.no_grad():
                 for x, wdl, move_idx, move_prob in val_loader:
-                    x = x.to(device, non_blocking=True)
+                    x = x.to(device, non_blocking=True, memory_format=torch.channels_last if use_channels_last else torch.contiguous_format)
                     wdl = wdl.to(device, non_blocking=True)
                     move_idx = move_idx.to(device, non_blocking=True)
                     move_prob = move_prob.to(device, non_blocking=True)
@@ -231,8 +238,11 @@ def main():
             pt_path = weights_dir / f"{args.out_name}.pt"
             torch.save({"preset": args.preset, "model": model.state_dict()}, pt_path)
             onnx_path = weights_dir / f"{args.out_name}.onnx"
-            export_model_onnx(model, onnx_path)
-            model.to(device)
+            export_model_onnx(model.to("cpu", memory_format=torch.contiguous_format), onnx_path)
+            if use_channels_last:
+                model.to(device, memory_format=torch.channels_last)
+            else:
+                model.to(device)
             print(f"Saved best checkpoint -> {pt_path} & {onnx_path}")
 
 

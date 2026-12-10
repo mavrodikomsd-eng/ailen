@@ -103,6 +103,8 @@ impl OnnxEvaluator {
                     b.with_execution_providers([ort::ep::CUDA::default()
                         .with_tf32(true)
                         .with_conv_max_workspace(true)
+                        .with_prefer_nhwc(true)
+                        .with_fuse_conv_bias(true)
                         .build()
                         .error_on_failure()])
                         .map_err(|e| e.to_string())

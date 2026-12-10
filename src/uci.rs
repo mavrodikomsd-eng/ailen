@@ -1,6 +1,8 @@
 use std::io::{self, BufRead, Write};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use cozy_chess::Color;
 
@@ -49,12 +51,30 @@ impl Default for UciState {
     }
 }
 
+fn finish_search(
+    active: &mut Option<JoinHandle<MctsEngine>>,
+    stop_flag: &AtomicBool,
+    search_gen: &AtomicU64,
+    engine_slot: &mut Option<MctsEngine>,
+) {
+    if let Some(handle) = active.take() {
+        search_gen.fetch_add(1, Ordering::Relaxed);
+        stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(eng) = handle.join() {
+            *engine_slot = Some(eng);
+        }
+    }
+}
+
 pub fn run_uci_loop() {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut state = UciState::default();
-    let mut engine = MctsEngine::new();
-    let stop_flag = AtomicBool::new(false);
+    let mut engine_slot = Some(MctsEngine::new());
+    let mut active_search: Option<JoinHandle<MctsEngine>> = None;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let search_gen = Arc::new(AtomicU64::new(0));
+    let mut pending_ponder_ms: Option<u64> = None;
 
     for line in stdin.lock().lines() {
         let Ok(raw) = line else {
@@ -85,6 +105,7 @@ pub fn run_uci_loop() {
                     "option name Contempt type spin default 0 min -50 max 50"
                 )
                 .ok();
+                writeln!(stdout, "option name Ponder type check default false").ok();
                 writeln!(
                     stdout,
                     "option name UseBook type check default true"
@@ -123,17 +144,26 @@ pub fn run_uci_loop() {
                 stdout.flush().ok();
             }
             "ucinewgame" => {
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
+                pending_ponder_ms = None;
                 state.pos = Position::startpos();
-                engine.clear();
+                if let Some(eng) = engine_slot.as_mut() {
+                    eng.clear();
+                }
             }
             "position" => {
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
                 parse_position(&mut state.pos, &tokens[1..]);
             }
             "setoption" => {
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
                 handle_setoption(&mut state, &tokens[1..]);
             }
             "go" => {
-                if state.use_book {
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
+                let is_ponder = tokens[1..].contains(&"ponder");
+
+                if !is_ponder && state.use_book {
                     if let Some(book) = &state.book {
                         if let Some(book_mv) = book.probe_move(&state.pos) {
                             let is_castle = state.pos.is_castle_move(book_mv);
@@ -146,78 +176,116 @@ pub fn run_uci_loop() {
                     }
                 }
 
-                if let Some(tb) = &state.syzygy {
-                    if let Some((tb_move, outcome)) = tb.best_move(&state.pos.board) {
-                        let (cp, wdl) = match outcome {
-                            TbOutcome::Win => (20000, [1000, 0, 0]),
-                            TbOutcome::Draw => (0, [0, 1000, 0]),
-                            TbOutcome::Loss => (-20000, [0, 0, 1000]),
-                        };
-                        writeln!(
-                            stdout,
-                            "info depth 1 seldepth 1 multipv 1 score cp {cp} wdl {} {} {} nodes 1 nps 1000 time 1 pv {tb_move}",
-                            wdl[0], wdl[1], wdl[2]
-                        )
-                        .ok();
-                        writeln!(stdout, "bestmove {tb_move}").ok();
-                        stdout.flush().ok();
-                        continue;
+                if !is_ponder {
+                    if let Some(tb) = &state.syzygy {
+                        if let Some((tb_move, outcome)) = tb.best_move(&state.pos.board) {
+                            let (cp, wdl) = match outcome {
+                                TbOutcome::Win => (20000, [1000, 0, 0]),
+                                TbOutcome::Draw => (0, [0, 1000, 0]),
+                                TbOutcome::Loss => (-20000, [0, 0, 1000]),
+                            };
+                            writeln!(
+                                stdout,
+                                "info depth 1 seldepth 1 multipv 1 score cp {cp} wdl {} {} {} nodes 1 nps 1000 time 1 pv {tb_move}",
+                                wdl[0], wdl[1], wdl[2]
+                            )
+                            .ok();
+                            writeln!(stdout, "bestmove {tb_move}").ok();
+                            stdout.flush().ok();
+                            continue;
+                        }
                     }
                 }
 
-                let limits = parse_go_limits(
+                let mut limits = parse_go_limits(
                     &tokens[1..],
                     state.pos.side_to_move(),
                     state.pos.board.fullmove_number(),
                 );
-                stop_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                let result = engine.search_with_syzygy(
-                    &state.pos,
-                    state.evaluator.as_ref(),
-                    &state.cfg,
-                    &limits,
-                    &stop_flag,
-                    state.syzygy.as_deref(),
-                );
-
-                for line in &result.lines {
-                    let pv_str = line.moves.join(" ");
-                    writeln!(
-                        stdout,
-                        "info depth {} seldepth {} multipv {} score cp {} wdl {} {} {} nodes {} nps {} time {} pv {}",
-                        result.seldepth.max(1),
-                        result.seldepth.max(1),
-                        line.multipv,
-                        line.cp,
-                        line.wdl_mille[0],
-                        line.wdl_mille[1],
-                        line.wdl_mille[2],
-                        result.total_nodes,
-                        result.nps,
-                        result.elapsed_ms,
-                        pv_str
-                    )
-                    .ok();
-                }
-
-                if let Some(ponder) = &result.ponder_uci {
-                    writeln!(stdout, "bestmove {} ponder {ponder}", result.best_move_uci).ok();
+                if is_ponder {
+                    pending_ponder_ms = limits.max_time_ms;
+                    limits.max_time_ms = None;
+                    limits.max_nodes = None;
                 } else {
-                    writeln!(stdout, "bestmove {}", result.best_move_uci).ok();
+                    pending_ponder_ms = None;
                 }
-                stdout.flush().ok();
+
+                let mut eng = engine_slot.take().unwrap_or_else(MctsEngine::new);
+                let pos = state.pos.clone();
+                let evaluator = Arc::clone(&state.evaluator);
+                let cfg = state.cfg.clone();
+                let syzygy = state.syzygy.clone();
+                let sf = Arc::clone(&stop_flag);
+                sf.store(false, Ordering::Relaxed);
+                let my_gen = search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+                active_search = Some(std::thread::spawn(move || {
+                    let result = eng.search_with_syzygy(
+                        &pos,
+                        evaluator.as_ref(),
+                        &cfg,
+                        &limits,
+                        &sf,
+                        syzygy.as_deref(),
+                    );
+                    let mut out = io::stdout().lock();
+                    for line in &result.lines {
+                        let pv_str = line.moves.join(" ");
+                        writeln!(
+                            out,
+                            "info depth {} seldepth {} multipv {} score cp {} wdl {} {} {} nodes {} nps {} time {} pv {}",
+                            result.seldepth.max(1),
+                            result.seldepth.max(1),
+                            line.multipv,
+                            line.cp,
+                            line.wdl_mille[0],
+                            line.wdl_mille[1],
+                            line.wdl_mille[2],
+                            result.total_nodes,
+                            result.nps,
+                            result.elapsed_ms,
+                            pv_str
+                        )
+                        .ok();
+                    }
+                    if let Some(ponder) = &result.ponder_uci {
+                        writeln!(out, "bestmove {} ponder {ponder}", result.best_move_uci).ok();
+                    } else {
+                        writeln!(out, "bestmove {}", result.best_move_uci).ok();
+                    }
+                    out.flush().ok();
+                    let _ = my_gen;
+                    eng
+                }));
+            }
+            "ponderhit" => {
+                if let Some(ms) = pending_ponder_ms.take() {
+                    let sf = Arc::clone(&stop_flag);
+                    let gen_ref = Arc::clone(&search_gen);
+                    let target_gen = gen_ref.load(Ordering::Relaxed);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        if gen_ref.load(Ordering::Relaxed) == target_gen {
+                            sf.store(true, Ordering::Relaxed);
+                        }
+                    });
+                }
             }
             "d" => {
                 writeln!(stdout, "{}", state.pos.board).ok();
                 stdout.flush().ok();
             }
             "stop" => {
-                stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
             }
-            "quit" => break,
+            "quit" => {
+                finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
+                break;
+            }
             _ => {}
         }
     }
+    finish_search(&mut active_search, &stop_flag, &search_gen, &mut engine_slot);
 }
 
 fn parse_position(pos: &mut Position, args: &[&str]) {
