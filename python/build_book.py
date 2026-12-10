@@ -164,7 +164,6 @@ def main():
 
     add_pgn_to_book(root / "data/gm/gm_games.pgn", book_counts, max_plies=16, win_weight=3, draw_weight=1)
     add_pgn_to_book(root / "data/magnus/magnus_best.pgn", book_counts, max_plies=18, win_weight=4, draw_weight=1)
-    add_pgn_to_book(root / "data/witty/witty_chesscom.pgn", book_counts, max_plies=12, win_weight=2, draw_weight=0)
     inject_alien_gambit_theory(Path(args.sf_exe), book_counts)
 
     write_polyglot_book(book_counts, root / args.out)
