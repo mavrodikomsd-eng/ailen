@@ -230,6 +230,6 @@ py -3.12 -u python/eval_elo.py --sf-elo 1500 --games 12 --nodes 400
 ## Результаты и документация
 
 - **[TOURNAMENT.md](TOURNAMENT.md)** — итоги кругового турнира (11 участников, 110 партий): **`ailen-medium-v1.3`** разделил 2–3 места по очкам со **`Stockfish-2650`** (`14.5 / 20`, `72.5%`, ничья `1.0–1.0` в личной встрече, `9.5 / 10` против всех остальных моделей Ailen).
-- **[TRAINING_LOG.md](TRAINING_LOG.md)** — полный журнал сбора датасетов (более `14.9M` позиций, включая чистую базу `depth >= 20`), тренировок от `tiny` до **`ailen-large-v1.1`** (`25.7M`) и дистиллированной **`ailen-medium-v3`** (`~2606 Elo` vs `SF-2650` на `2500` узлах, новая боевая модель `AilenBOT`), `ailen-small-v4-distill` и экспериментального **`ailen-transformer-v1`**.
+- **[TRAINING_LOG.md](TRAINING_LOG.md)** — полный журнал сбора датасетов (более `14.9M` позиций, включая чистую базу `depth >= 20`), тренировок от `tiny` до **`ailen-large-v1.1`** (`25.7M`), дистиллированной **`ailen-medium-v3`** (`~2606 Elo` vs `SF-2650`) и сбалансированной **`ailen-medium-v3.2`** (`~2561 Elo` vs `SF-2650`, фиксы ошибок `v3`, новая боевая модель `AilenBOT`), а также `ailen-small-v4-distill` и **`ailen-transformer-v1`**.
 - **[HF_MODEL_CARD.md](HF_MODEL_CARD.md)** — карточка моделей для Hugging Face Hub: **[huggingface.co/mavrodikom/ailen](https://huggingface.co/mavrodikom/ailen)** (веса `.onnx` / `.pt` и примеры запуска).
 - **Поиск MCTS:** `LCB` выбор корня, `Eval Cache (tt)` для перестановок, `endgame mop-up` и поддержка 3–4–5-фигурных таблиц **Syzygy** (`shakmaty-syzygy`).
