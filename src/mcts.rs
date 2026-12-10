@@ -275,7 +275,7 @@ impl MctsEngine {
             // Create and immediately evaluate root
             self.nodes.push(Node::new(None, false, 1.0));
             let root_eval = evaluator.evaluate_batch(&[root_pos]);
-            self.expand_node(
+            let root_parent_val = self.expand_node(
                 0,
                 root_pos,
                 &root_eval[0].policy_logits,
@@ -283,6 +283,9 @@ impl MctsEngine {
                 cfg,
                 syzygy,
             );
+            // Seed root visit/value so batch 1 uses exact root FPU instead of -0.25
+            self.nodes[0].visits = 1;
+            self.nodes[0].value_sum = root_parent_val as f64;
             1
         };
         let mut seldepth: usize = 1;
@@ -322,20 +325,41 @@ impl MctsEngine {
         let mut pending_set: HashSet<usize> = HashSet::with_capacity(batch_target);
         let mut eval_out = BatchEvalOutput::default();
 
+        let ply = (root_pos.board.fullmove_number() as usize).saturating_sub(1) * 2
+            + usize::from(root_pos.side_to_move() == Color::Black);
+        let allow_temp = cfg.opening_temp > 0.0 && ply < cfg.temp_plies;
+
         while total_evals < max_nodes && !stop_flag.load(Ordering::Relaxed) {
             if let Some(ms) = limits.max_time_ms {
-                if start.elapsed().as_millis() as u64 >= ms {
+                let elapsed = start.elapsed().as_millis() as u64;
+                if elapsed >= ms {
+                    break;
+                }
+                if limits.max_nodes.is_none()
+                    && !allow_temp
+                    && total_evals >= 512
+                    && elapsed >= (ms * 45 / 100)
+                    && self.should_stop_early_lcb()
+                {
                     break;
                 }
             }
 
+            let cur_batch = if self.nodes.len() < 128 {
+                batch_target.min(32)
+            } else if self.nodes.len() < 512 {
+                batch_target.min(64)
+            } else {
+                batch_target
+            };
+
             pending_len = 0;
             pending_set.clear();
 
-            // Collect up to `batch_target` leaves via PUCT + Virtual Loss
-            let max_attempts = batch_target * 2;
+            // Collect up to `cur_batch` leaves via PUCT + Virtual Loss
+            let max_attempts = cur_batch * 2;
             for _ in 0..max_attempts {
-                if pending_len >= batch_target || total_evals + (pending_len as u64) >= max_nodes {
+                if pending_len >= cur_batch || total_evals + (pending_len as u64) >= max_nodes {
                     break;
                 }
 
@@ -351,7 +375,7 @@ impl MctsEngine {
                     NodeState::Unexpanded => {
                         if pending_set.contains(&leaf_idx) {
                             self.remove_virtual_loss(&pending[pending_len].path);
-                            if pending_len >= (batch_target / 2).max(1) {
+                            if pending_len >= (cur_batch / 2).max(1) {
                                 break;
                             }
                             continue;
@@ -409,10 +433,6 @@ impl MctsEngine {
         } else {
             total_evals.saturating_mul(1000)
         };
-
-        let ply = (root_pos.board.fullmove_number() as usize).saturating_sub(1) * 2
-            + usize::from(root_pos.side_to_move() == Color::Black);
-        let allow_temp = cfg.opening_temp > 0.0 && ply < cfg.temp_plies;
 
         self.last_root_board = Some(root_pos.board.clone());
         self.build_result(cfg, allow_temp, total_evals, elapsed_ms, nps, seldepth)
@@ -548,6 +568,7 @@ impl MctsEngine {
         let stm = pos.side_to_move();
         let children_start = self.nodes.len();
         let mut max_logit = f32::NEG_INFINITY;
+        let mut has_immediate_mate = false;
 
         pos.board.generate_moves(|piece_moves| {
             for mv in piece_moves {
@@ -564,6 +585,7 @@ impl MctsEngine {
                     // Mark immediate checkmate with negative sentinel so softmax skips it,
                     // then restore prior >= 0.95 after normalization.
                     child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+                    has_immediate_mate = true;
                 }
                 self.nodes.push(child_node);
             }
@@ -592,6 +614,11 @@ impl MctsEngine {
 
         self.nodes[node_idx].children_start = children_start;
         self.nodes[node_idx].children_len = children_len;
+        if node_idx != 0 && has_immediate_mate {
+            // Node has a forced mate-in-1 -> parent loses (-1.0), prune further sibling descents
+            self.nodes[node_idx].state = NodeState::Terminal(-1.0, [1.0, 0.0, 0.0]);
+            return -1.0;
+        }
         self.nodes[node_idx].state = NodeState::Expanded;
 
         if pos.repetition_count() == 0 && pos.board.halfmove_clock() < 60 && self.tt.len() < 131_072 {
@@ -600,7 +627,9 @@ impl MctsEngine {
 
         // `wdl` is from `pos.side_to_move()`'s perspective -> negate for parent's perspective
         let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
-        node_val = apply_endgame_shaping(&pos.board, node_val);
+        if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
+            node_val = apply_endgame_shaping(&pos.board, node_val);
+        }
         -node_val
     }
 
@@ -629,7 +658,9 @@ impl MctsEngine {
         self.nodes[node_idx].state = NodeState::Expanded;
 
         let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
-        node_val = apply_endgame_shaping(&pos.board, node_val);
+        if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
+            node_val = apply_endgame_shaping(&pos.board, node_val);
+        }
         -node_val
     }
 
@@ -666,6 +697,43 @@ impl MctsEngine {
         }
     }
 
+    fn should_stop_early_lcb(&self) -> bool {
+        let root = &self.nodes[0];
+        if root.children_len < 2 {
+            return true;
+        }
+        let start = root.children_start;
+        let end = start + root.children_len;
+        let mut best_idx = start;
+        let mut best_v = 0u32;
+        let mut second_idx = start;
+        let mut second_v = 0u32;
+
+        for idx in start..end {
+            let n = &self.nodes[idx];
+            if matches!(n.state, NodeState::Terminal(v, _) if v >= 0.99) {
+                return true;
+            }
+            if n.visits > best_v {
+                second_v = best_v;
+                second_idx = best_idx;
+                best_v = n.visits;
+                best_idx = idx;
+            } else if n.visits > second_v {
+                second_v = n.visits;
+                second_idx = idx;
+            }
+        }
+        if best_v < 64 || second_v == 0 || best_v < second_v.saturating_mul(3) {
+            return false;
+        }
+        let best = &self.nodes[best_idx];
+        let second = &self.nodes[second_idx];
+        let lcb_best = best.q_parent() - 0.18 / (best_v as f64).sqrt();
+        let ucb_second = second.q_parent() + 0.18 / (second_v as f64).sqrt();
+        lcb_best > ucb_second + 0.14
+    }
+
     fn build_result(
         &self,
         cfg: &SearchConfig,
@@ -681,7 +749,9 @@ impl MctsEngine {
         let mut children: Vec<usize> = (start..end).collect();
         let lcb_score = |idx: usize| -> f64 {
             let n = &self.nodes[idx];
-            if n.visits == 0 {
+            if matches!(n.state, NodeState::Terminal(v, _) if v >= 0.99) {
+                100.0
+            } else if n.visits == 0 {
                 -10.0 + n.prior as f64
             } else {
                 n.q_parent() - 0.18 / (n.visits as f64).sqrt()
