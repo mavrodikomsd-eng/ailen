@@ -183,6 +183,12 @@ impl Position {
         false
     }
 
+    pub fn is_rule_draw(&self) -> bool {
+        self.repetition_count() >= 3
+            || self.board.halfmove_clock() >= 100
+            || self.is_insufficient_material()
+    }
+
     pub fn terminal_result(&self) -> TerminalResult {
         if self.repetition_count() >= 3 || self.board.halfmove_clock() >= 100 {
             return TerminalResult::Draw;

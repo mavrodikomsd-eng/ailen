@@ -1,13 +1,16 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use cozy_chess::{Color, Move};
+use cozy_chess::{
+    get_bishop_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard, Color,
+    GameStatus, Move, Piece, Square,
+};
 use rand::Rng;
 
 use crate::eval::{BatchEvalOutput, Evaluator};
 use crate::move_map::{move_to_policy_index, move_to_uci, POLICY_SIZE};
-use crate::position::{Position, TerminalResult};
+use crate::position::Position;
 use crate::syzygy::{SyzygyTables, TbOutcome};
 
 #[derive(Clone, Debug)]
@@ -83,8 +86,6 @@ struct Node {
     virtual_loss: u32,
     /// Sum of values from the PARENT's perspective (`[-1, 1]`).
     value_sum: f64,
-    /// Sum of `[win, draw, loss]` from THIS node's side-to-move perspective.
-    wdl_sum: [f64; 3],
     children_start: usize,
     children_len: usize,
     state: NodeState,
@@ -99,7 +100,6 @@ impl Node {
             visits: 0,
             virtual_loss: 0,
             value_sum: 0.0,
-            wdl_sum: [0.0; 3],
             children_start: 0,
             children_len: 0,
             state: NodeState::Unexpanded,
@@ -116,9 +116,48 @@ impl Node {
     }
 }
 
+const TT_SLOTS: usize = 65_536;
+const TT_MASK: usize = TT_SLOTS - 1;
+const TT_PRIORS_CAP: usize = 2_097_152;
+
+#[derive(Clone, Copy, Default)]
+struct TtSlot {
+    hash: u64,
+    wdl: [f32; 3],
+    offset: u32,
+    len: u16,
+    gen_tag: u16,
+}
+
+#[inline]
+fn gives_check_candidate(board: &cozy_chess::Board, mv: Move, opp_king: Square) -> bool {
+    let piece = board.piece_on(mv.from);
+    let direct = match mv.promotion.or(piece) {
+        Some(Piece::Knight) => get_knight_moves(mv.to).has(opp_king),
+        Some(Piece::Pawn) => get_pawn_attacks(mv.to, board.side_to_move()).has(opp_king),
+        Some(Piece::King) => return true,
+        Some(Piece::Bishop) => get_bishop_moves(mv.to, BitBoard::EMPTY).has(opp_king),
+        Some(Piece::Rook) => get_rook_moves(mv.to, BitBoard::EMPTY).has(opp_king),
+        Some(Piece::Queen) => {
+            (get_bishop_moves(mv.to, BitBoard::EMPTY) | get_rook_moves(mv.to, BitBoard::EMPTY))
+                .has(opp_king)
+        }
+        None => false,
+    };
+    if direct {
+        return true;
+    }
+    let aligned =
+        get_bishop_moves(opp_king, BitBoard::EMPTY) | get_rook_moves(opp_king, BitBoard::EMPTY);
+    aligned.has(mv.from)
+}
+
 pub struct MctsEngine {
     nodes: Vec<Node>,
-    tt: HashMap<u64, (usize, [f32; 3])>,
+    root_wdl: Vec<[f64; 3]>,
+    tt: Vec<TtSlot>,
+    tt_priors: Vec<(u16, f32)>,
+    tt_gen: u16,
     last_root_board: Option<cozy_chess::Board>,
 }
 
@@ -132,15 +171,27 @@ impl MctsEngine {
     pub fn new() -> Self {
         Self {
             nodes: Vec::with_capacity(65_536),
-            tt: HashMap::with_capacity(32_768),
+            root_wdl: Vec::with_capacity(64),
+            tt: vec![TtSlot::default(); TT_SLOTS],
+            tt_priors: Vec::with_capacity(262_144),
+            tt_gen: 1,
             last_root_board: None,
         }
     }
 
     pub fn clear(&mut self) {
         self.nodes.clear();
-        self.tt.clear();
+        self.root_wdl.clear();
+        self.tt_gen = self.tt_gen.wrapping_add(1).max(1);
+        self.tt_priors.clear();
         self.last_root_board = None;
+    }
+
+    fn reset_root_wdl(&mut self) {
+        self.root_wdl.clear();
+        if let Some(root) = self.nodes.first() {
+            self.root_wdl.resize(root.children_len, [0.0; 3]);
+        }
     }
 
     fn retarget_subtree(&mut self, sub_root: usize) {
@@ -170,7 +221,8 @@ impl MctsEngine {
             idx += 1;
         }
         self.nodes = new_nodes;
-        self.tt.clear();
+        self.reset_root_wdl();
+        // Keep `self.tt` across moves (index-independent Zobrist policy+WDL cache)
     }
 
     fn try_reuse_tree(&mut self, root_pos: &Position) -> bool {
@@ -224,6 +276,7 @@ impl MctsEngine {
             for n in &mut self.nodes {
                 n.virtual_loss = 0;
             }
+            self.reset_root_wdl();
             return true;
         }
         self.retarget_subtree(sub_root);
@@ -271,7 +324,6 @@ impl MctsEngine {
             0
         } else {
             self.nodes.clear();
-            self.tt.clear();
             // Create and immediately evaluate root
             self.nodes.push(Node::new(None, false, 1.0));
             let root_eval = evaluator.evaluate_batch(&[root_pos]);
@@ -286,6 +338,7 @@ impl MctsEngine {
             // Seed root visit/value so batch 1 uses exact root FPU instead of -0.25
             self.nodes[0].visits = 1;
             self.nodes[0].value_sum = root_parent_val as f64;
+            self.reset_root_wdl();
             1
         };
         let mut seldepth: usize = 1;
@@ -382,15 +435,25 @@ impl MctsEngine {
                         }
                         let slot = &pending[pending_len];
                         if slot.pos.repetition_count() == 0 && slot.pos.board.halfmove_clock() < 60 {
-                            if let Some(&(src_idx, cached_wdl)) = self.tt.get(&slot.pos.board.hash()) {
+                            let h = slot.pos.board.hash();
+                            let tt_entry = self.tt[(h as usize) & TT_MASK];
+                            if tt_entry.gen_tag == self.tt_gen
+                                && tt_entry.hash == h
+                                && (tt_entry.offset as usize) + (tt_entry.len as usize)
+                                    <= self.tt_priors.len()
+                            {
                                 let val_parent = self.expand_from_cache(
                                     leaf_idx,
                                     &pending[pending_len].pos,
-                                    src_idx,
-                                    cached_wdl,
+                                    tt_entry,
                                     cfg,
                                 );
-                                self.backup_path(&pending[pending_len].path, val_parent, cached_wdl, true);
+                                self.backup_path(
+                                    &pending[pending_len].path,
+                                    val_parent,
+                                    tt_entry.wdl,
+                                    true,
+                                );
                                 total_evals += 1;
                                 continue;
                             }
@@ -523,29 +586,11 @@ impl MctsEngine {
             return parent_val;
         }
 
-        match pos.terminal_result() {
-            TerminalResult::Win(winner) => {
-                // If `winner == !pos.side_to_move()`, then the parent just delivered mate (+1.0 for parent)
-                let parent_val = if winner != pos.side_to_move() {
-                    1.0
-                } else {
-                    -1.0
-                };
-                let node_wdl = if parent_val > 0.0 {
-                    [0.0, 0.0, 1.0]
-                } else {
-                    [1.0, 0.0, 0.0]
-                };
-                self.nodes[node_idx].state = NodeState::Terminal(parent_val, node_wdl);
-                return parent_val;
-            }
-            TerminalResult::Draw => {
-                let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
-                let parent_val = -draw_val_for_node;
-                self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
-                return parent_val;
-            }
-            TerminalResult::Ongoing => {}
+        if pos.is_rule_draw() {
+            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let parent_val = -draw_val_for_node;
+            self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
+            return parent_val;
         }
 
         if node_idx != 0 {
@@ -566,9 +611,11 @@ impl MctsEngine {
         }
 
         let stm = pos.side_to_move();
+        let opp_king = pos.board.king(!stm);
         let children_start = self.nodes.len();
         let mut max_logit = f32::NEG_INFINITY;
         let mut has_immediate_mate = false;
+        let mut policy_indices_buf: Vec<u16> = Vec::with_capacity(48);
 
         pos.board.generate_moves(|piece_moves| {
             for mv in piece_moves {
@@ -579,14 +626,15 @@ impl MctsEngine {
                     max_logit = logit;
                 }
                 let mut child_node = Node::new(Some(mv), is_castle, logit);
-                let mut next = pos.board.clone();
-                next.play_unchecked(mv);
-                if !next.checkers().is_empty() && next.status() == cozy_chess::GameStatus::Won {
-                    // Mark immediate checkmate with negative sentinel so softmax skips it,
-                    // then restore prior >= 0.95 after normalization.
-                    child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
-                    has_immediate_mate = true;
+                if gives_check_candidate(&pos.board, mv, opp_king) {
+                    let mut next = pos.board.clone();
+                    next.play_unchecked(mv);
+                    if !next.checkers().is_empty() && next.status() == GameStatus::Won {
+                        child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+                        has_immediate_mate = true;
+                    }
                 }
+                policy_indices_buf.push(p_idx as u16);
                 self.nodes.push(child_node);
             }
             false
@@ -594,8 +642,14 @@ impl MctsEngine {
 
         let children_len = self.nodes.len() - children_start;
         if children_len == 0 {
-            self.nodes[node_idx].state = NodeState::Terminal(0.0, [0.0, 1.0, 0.0]);
-            return 0.0;
+            if !pos.board.checkers().is_empty() {
+                self.nodes[node_idx].state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+                return 1.0;
+            }
+            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let parent_val = -draw_val_for_node;
+            self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
+            return parent_val;
         }
 
         let mut sum_exp = 0.0f32;
@@ -615,17 +669,29 @@ impl MctsEngine {
         self.nodes[node_idx].children_start = children_start;
         self.nodes[node_idx].children_len = children_len;
         if node_idx != 0 && has_immediate_mate {
-            // Node has a forced mate-in-1 -> parent loses (-1.0), prune further sibling descents
             self.nodes[node_idx].state = NodeState::Terminal(-1.0, [1.0, 0.0, 0.0]);
             return -1.0;
         }
         self.nodes[node_idx].state = NodeState::Expanded;
 
-        if pos.repetition_count() == 0 && pos.board.halfmove_clock() < 60 && self.tt.len() < 131_072 {
-            self.tt.entry(pos.board.hash()).or_insert((node_idx, wdl));
+        if pos.repetition_count() == 0
+            && pos.board.halfmove_clock() < 60
+            && self.tt_priors.len() + children_len <= TT_PRIORS_CAP
+        {
+            let h = pos.board.hash();
+            let offset = self.tt_priors.len() as u32;
+            for (k, &p_idx) in policy_indices_buf.iter().enumerate() {
+                self.tt_priors.push((p_idx, self.nodes[children_start + k].prior));
+            }
+            self.tt[(h as usize) & TT_MASK] = TtSlot {
+                hash: h,
+                wdl,
+                offset,
+                len: children_len as u16,
+                gen_tag: self.tt_gen,
+            };
         }
 
-        // `wdl` is from `pos.side_to_move()`'s perspective -> negate for parent's perspective
         let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
         if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
             node_val = apply_endgame_shaping(&pos.board, node_val);
@@ -637,26 +703,49 @@ impl MctsEngine {
         &mut self,
         node_idx: usize,
         pos: &Position,
-        src_idx: usize,
-        wdl: [f32; 3],
+        slot: TtSlot,
         cfg: &SearchConfig,
     ) -> f32 {
-        let src_start = self.nodes[src_idx].children_start;
-        let src_len = self.nodes[src_idx].children_len;
+        let stm = pos.side_to_move();
+        let opp_king = pos.board.king(!stm);
         let children_start = self.nodes.len();
-        self.nodes.reserve(src_len);
-        for j in src_start..src_start + src_len {
-            let src = &self.nodes[j];
-            let mut child = Node::new(src.mv, src.is_castle, src.prior);
-            if matches!(src.state, NodeState::Terminal(1.0, _)) {
-                child.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+        let cached_slice = &self.tt_priors[slot.offset as usize..slot.offset as usize + slot.len as usize];
+        self.nodes.reserve(cached_slice.len());
+
+        let mut idx_in_slice = 0usize;
+        pos.board.generate_moves(|piece_moves| {
+            for mv in piece_moves {
+                let is_castle = pos.is_castle_move(mv);
+                let p_idx = move_to_policy_index(mv, stm, is_castle) as u16;
+                let prior = if idx_in_slice < cached_slice.len() && cached_slice[idx_in_slice].0 == p_idx {
+                    cached_slice[idx_in_slice].1
+                } else {
+                    cached_slice
+                        .iter()
+                        .find(|&&(ci, _)| ci == p_idx)
+                        .map(|&(_, pr)| pr)
+                        .unwrap_or(0.01)
+                };
+                idx_in_slice += 1;
+                let mut child = Node::new(Some(mv), is_castle, prior);
+                if gives_check_candidate(&pos.board, mv, opp_king) {
+                    let mut next = pos.board.clone();
+                    next.play_unchecked(mv);
+                    if !next.checkers().is_empty() && next.status() == GameStatus::Won {
+                        child.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
+                    }
+                }
+                self.nodes.push(child);
             }
-            self.nodes.push(child);
-        }
+            false
+        });
+
+        let children_len = self.nodes.len() - children_start;
         self.nodes[node_idx].children_start = children_start;
-        self.nodes[node_idx].children_len = src_len;
+        self.nodes[node_idx].children_len = children_len;
         self.nodes[node_idx].state = NodeState::Expanded;
 
+        let wdl = slot.wdl;
         let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
         if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
             node_val = apply_endgame_shaping(&pos.board, node_val);
@@ -678,20 +767,24 @@ impl MctsEngine {
             leaf_wdl_node[2] as f64,
         ];
 
-        for (step_from_leaf, &idx) in path.iter().rev().enumerate() {
+        let root_start = self.nodes[0].children_start;
+        for &idx in path.iter().rev() {
             let node = &mut self.nodes[idx];
             if clear_virtual_loss && idx != 0 {
                 node.virtual_loss = node.virtual_loss.saturating_sub(1);
             }
             node.visits += 1;
             node.value_sum += val;
-            node.wdl_sum[0] += wdl[0];
-            node.wdl_sum[1] += wdl[1];
-            node.wdl_sum[2] += wdl[2];
 
-            // Alternate perspective going up the tree with slight distance discount
-            // so shorter mates and faster wins always outrank stalling checks.
-            let _ = step_from_leaf;
+            if path.len() >= 2 && idx == path[1] {
+                let rel = idx.saturating_sub(root_start);
+                if rel < self.root_wdl.len() {
+                    self.root_wdl[rel][0] += wdl[0];
+                    self.root_wdl[rel][1] += wdl[1];
+                    self.root_wdl[rel][2] += wdl[2];
+                }
+            }
+
             val = -(val * 0.992);
             wdl = [wdl[2], wdl[1], wdl[0]];
         }
@@ -772,12 +865,16 @@ impl MctsEngine {
             let q = child.q_parent();
             let cp = q_to_cp(q);
             let wdl_mille = if child.visits > 0 {
-                // child.wdl_sum is from child's STM (opponent); invert for root's STM!
-                let v = child.visits as f64;
-                let w = ((child.wdl_sum[2] / v) * 1000.0).round() as u32;
-                let d = ((child.wdl_sum[1] / v) * 1000.0).round() as u32;
-                let l = 1000u32.saturating_sub(w + d);
-                [w, d, l]
+                let rel = c_idx.saturating_sub(start);
+                if rel < self.root_wdl.len() {
+                    let v = child.visits as f64;
+                    let w = ((self.root_wdl[rel][2] / v) * 1000.0).round() as u32;
+                    let d = ((self.root_wdl[rel][1] / v) * 1000.0).round() as u32;
+                    let l = 1000u32.saturating_sub(w + d);
+                    [w, d, l]
+                } else {
+                    [333, 334, 333]
+                }
             } else {
                 [333, 334, 333]
             };
