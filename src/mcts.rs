@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cozy_chess::{
-    get_bishop_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard, Color,
-    GameStatus, Move, Piece, Square,
+    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves,
+    BitBoard, Color, GameStatus, Move, Piece, Square,
 };
 use rand::Rng;
 
@@ -24,6 +24,7 @@ pub struct SearchConfig {
     /// Sampling temperature for the first `temp_plies` half-moves (0.0 = deterministic).
     pub opening_temp: f32,
     pub temp_plies: usize,
+    pub endgame_shaping: bool,
 }
 
 impl Default for SearchConfig {
@@ -37,6 +38,7 @@ impl Default for SearchConfig {
             multipv: 1,
             opening_temp: 0.0,
             temp_plies: 12,
+            endgame_shaping: true,
         }
     }
 }
@@ -159,6 +161,7 @@ pub struct MctsEngine {
     tt_priors: Vec<(u16, f32)>,
     tt_gen: u16,
     last_root_board: Option<cozy_chess::Board>,
+    root_stm: Color,
 }
 
 impl Default for MctsEngine {
@@ -176,6 +179,16 @@ impl MctsEngine {
             tt_priors: Vec::with_capacity(262_144),
             tt_gen: 1,
             last_root_board: None,
+            root_stm: Color::White,
+        }
+    }
+
+    #[inline]
+    fn signed_contempt(&self, cfg: &SearchConfig, stm: Color) -> f32 {
+        if stm == self.root_stm {
+            cfg.contempt
+        } else {
+            -cfg.contempt
         }
     }
 
@@ -304,6 +317,7 @@ impl MctsEngine {
         syzygy: Option<&SyzygyTables>,
     ) -> SearchResult {
         let start = Instant::now();
+        self.root_stm = root_pos.side_to_move();
         let legal = root_pos.legal_moves();
         if legal.is_empty() {
             self.clear();
@@ -551,6 +565,9 @@ impl MctsEngine {
                 return cur_idx;
             }
 
+            let start = node.children_start;
+            let end = start + node.children_len;
+
             let parent_visits = (node.visits + node.virtual_loss).max(1) as f64;
             let sqrt_parent = parent_visits.sqrt();
             let parent_q = if node.visits > 0 {
@@ -559,10 +576,16 @@ impl MctsEngine {
             } else {
                 0.0
             };
-            let fpu = parent_q - (cfg.fpu_reduction as f64);
-
-            let start = node.children_start;
-            let end = start + node.children_len;
+            let mut visited_policy = 0.0f64;
+            for c_idx in start..end {
+                let c = &self.nodes[c_idx];
+                if c.visits + c.virtual_loss > 0 {
+                    visited_policy += c.prior as f64;
+                }
+            }
+            let fpu = parent_q - (cfg.fpu_reduction as f64) * visited_policy.clamp(0.0, 1.0).sqrt();
+            let cpuct_dyn =
+                (cfg.cpuct as f64) + 1.25 * ((1.0 + parent_visits + 4096.0) / 4096.0).ln();
 
             let mut best_child = start;
             let mut best_score = f64::NEG_INFINITY;
@@ -576,7 +599,7 @@ impl MctsEngine {
                     (child.value_sum - (child.virtual_loss as f64) * (cfg.virtual_loss as f64))
                         / eff_visits
                 };
-                let u = (cfg.cpuct as f64) * (child.prior as f64) * (sqrt_parent / (1.0 + eff_visits));
+                let u = cpuct_dyn * (child.prior as f64) * (sqrt_parent / (1.0 + eff_visits));
                 let score = q + u;
                 if score > best_score {
                     best_score = score;
@@ -610,14 +633,14 @@ impl MctsEngine {
         syzygy: Option<&SyzygyTables>,
     ) -> f32 {
         if node_idx != 0 && pos.repetition_count() >= 2 {
-            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let draw_val_for_node = -(self.signed_contempt(cfg, pos.side_to_move()).clamp(-0.5, 0.5));
             let parent_val = -draw_val_for_node;
             self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
             return parent_val;
         }
 
         if pos.is_rule_draw() {
-            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let draw_val_for_node = -(self.signed_contempt(cfg, pos.side_to_move()).clamp(-0.5, 0.5));
             let parent_val = -draw_val_for_node;
             self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
             return parent_val;
@@ -630,7 +653,8 @@ impl MctsEngine {
                         TbOutcome::Win => (-1.0f32, [1.0, 0.0, 0.0]),
                         TbOutcome::Loss => (1.0f32, [0.0, 0.0, 1.0]),
                         TbOutcome::Draw => {
-                            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+                            let draw_val_for_node =
+                                -(self.signed_contempt(cfg, pos.side_to_move()).clamp(-0.5, 0.5));
                             (-draw_val_for_node, [0.0, 1.0, 0.0])
                         }
                     };
@@ -651,18 +675,34 @@ impl MctsEngine {
             for mv in piece_moves {
                 let is_castle = pos.is_castle_move(mv);
                 let p_idx = move_to_policy_index(mv, stm, is_castle);
-                let logit = policy_logits.get(p_idx).copied().unwrap_or(-10.0);
+                let mut logit = policy_logits.get(p_idx).copied().unwrap_or(-10.0);
+                let mut is_immediate_mate = false;
+                if gives_check_candidate(&pos.board, mv, opp_king) {
+                    let mut next = pos.board.clone();
+                    next.play_unchecked(mv);
+                    if !next.checkers().is_empty() {
+                        if next.status() == GameStatus::Won {
+                            is_immediate_mate = true;
+                            has_immediate_mate = true;
+                        } else {
+                            logit += 0.22;
+                        }
+                    }
+                }
+                if !is_immediate_mate && pos.board.piece_on(mv.to).is_some() {
+                    let see = see_cp(&pos.board, mv);
+                    if see >= 150 {
+                        logit += 0.25;
+                    } else if see >= 50 {
+                        logit += 0.12;
+                    }
+                }
                 if logit > max_logit {
                     max_logit = logit;
                 }
                 let mut child_node = Node::new(Some(mv), is_castle, logit);
-                if gives_check_candidate(&pos.board, mv, opp_king) {
-                    let mut next = pos.board.clone();
-                    next.play_unchecked(mv);
-                    if !next.checkers().is_empty() && next.status() == GameStatus::Won {
-                        child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
-                        has_immediate_mate = true;
-                    }
+                if is_immediate_mate {
+                    child_node.state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
                 }
                 policy_indices_buf.push(p_idx as u16);
                 self.nodes.push(child_node);
@@ -676,15 +716,17 @@ impl MctsEngine {
                 self.nodes[node_idx].state = NodeState::Terminal(1.0, [0.0, 0.0, 1.0]);
                 return 1.0;
             }
-            let draw_val_for_node = -(cfg.contempt.clamp(-0.5, 0.5));
+            let draw_val_for_node =
+                -(self.signed_contempt(cfg, pos.side_to_move()).clamp(-0.5, 0.5));
             let parent_val = -draw_val_for_node;
             self.nodes[node_idx].state = NodeState::Terminal(parent_val, [0.0, 1.0, 0.0]);
             return parent_val;
         }
 
+        const POLICY_INV_TEMP: f32 = 1.0 / 1.18;
         let mut sum_exp = 0.0f32;
         for child in &mut self.nodes[children_start..children_start + children_len] {
-            let e = (child.prior - max_logit).exp();
+            let e = ((child.prior - max_logit) * POLICY_INV_TEMP).exp();
             child.prior = e;
             sum_exp += e;
         }
@@ -722,8 +764,9 @@ impl MctsEngine {
             };
         }
 
-        let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
-        if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
+        let c = self.signed_contempt(cfg, pos.side_to_move());
+        let mut node_val = (wdl[0] - wdl[2]) - c * wdl[1];
+        if cfg.endgame_shaping && (pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24) {
             node_val = apply_endgame_shaping(&pos.board, node_val);
         }
         -node_val
@@ -776,8 +819,9 @@ impl MctsEngine {
         self.nodes[node_idx].state = NodeState::Expanded;
 
         let wdl = slot.wdl;
-        let mut node_val = (wdl[0] - wdl[2]) - cfg.contempt * wdl[1];
-        if pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24 {
+        let c = self.signed_contempt(cfg, pos.side_to_move());
+        let mut node_val = (wdl[0] - wdl[2]) - c * wdl[1];
+        if cfg.endgame_shaping && (pos.board.occupied().len() <= 14 || pos.board.halfmove_clock() >= 24) {
             node_val = apply_endgame_shaping(&pos.board, node_val);
         }
         -node_val
@@ -815,7 +859,12 @@ impl MctsEngine {
                 }
             }
 
-            val = -(val * 0.992);
+            val = if val.abs() >= 0.99 {
+                // Keep forced mate ordering (faster mate > slower mate) strictly above non-mate evals.
+                -(val - val.signum() * 0.0003)
+            } else {
+                -val
+            };
             wdl = [wdl[2], wdl[1], wdl[0]];
         }
     }
@@ -1077,4 +1126,97 @@ fn apply_endgame_shaping(board: &cozy_chess::Board, raw_val: f32) -> f32 {
     }
 
     val.clamp(-0.975, 0.975)
+}
+
+#[inline]
+fn see_piece_val(piece: Piece) -> i32 {
+    match piece {
+        Piece::Pawn => 100,
+        Piece::Knight => 300,
+        Piece::Bishop => 320,
+        Piece::Rook => 500,
+        Piece::Queen => 900,
+        Piece::King => 20000,
+    }
+}
+
+#[inline]
+fn least_valuable_attacker(
+    board: &cozy_chess::Board,
+    side: Color,
+    sq: Square,
+    occ: BitBoard,
+) -> Option<(Square, Piece)> {
+    let side_bb = board.colors(side) & occ;
+    let pawns = side_bb & board.pieces(Piece::Pawn) & get_pawn_attacks(sq, !side);
+    if let Some(from) = pawns.next_square() {
+        return Some((from, Piece::Pawn));
+    }
+    let knights = side_bb & board.pieces(Piece::Knight) & get_knight_moves(sq);
+    if let Some(from) = knights.next_square() {
+        return Some((from, Piece::Knight));
+    }
+    let diag = get_bishop_moves(sq, occ);
+    let bishops = side_bb & board.pieces(Piece::Bishop) & diag;
+    if let Some(from) = bishops.next_square() {
+        return Some((from, Piece::Bishop));
+    }
+    let ortho = get_rook_moves(sq, occ);
+    let rooks = side_bb & board.pieces(Piece::Rook) & ortho;
+    if let Some(from) = rooks.next_square() {
+        return Some((from, Piece::Rook));
+    }
+    let queens = side_bb & board.pieces(Piece::Queen) & (diag | ortho);
+    if let Some(from) = queens.next_square() {
+        return Some((from, Piece::Queen));
+    }
+    let kings = side_bb & board.pieces(Piece::King) & get_king_moves(sq);
+    if let Some(from) = kings.next_square() {
+        return Some((from, Piece::King));
+    }
+    None
+}
+
+/// Fast Static Exchange Evaluation (centipawns) for a capture move.
+fn see_cp(board: &cozy_chess::Board, mv: Move) -> i32 {
+    let Some(captured) = board.piece_on(mv.to) else {
+        return 0;
+    };
+    let Some(mut attacker) = board.piece_on(mv.from) else {
+        return 0;
+    };
+
+    let mut gain = [0i32; 32];
+    let mut d = 0usize;
+    gain[0] = see_piece_val(captured);
+    if let Some(promo) = mv.promotion {
+        gain[0] += see_piece_val(promo) - 100;
+        attacker = promo;
+    }
+
+    let mut occ = board.occupied() ^ mv.from.bitboard();
+    let mut side = !board.side_to_move();
+
+    loop {
+        d += 1;
+        if d >= 31 {
+            break;
+        }
+        gain[d] = see_piece_val(attacker) - gain[d - 1];
+        if (-gain[d - 1]).max(gain[d]) < 0 {
+            break;
+        }
+        let Some((from_sq, next_piece)) = least_valuable_attacker(board, side, mv.to, occ) else {
+            break;
+        };
+        occ ^= from_sq.bitboard();
+        attacker = next_piece;
+        side = !side;
+    }
+
+    while d > 1 {
+        d -= 1;
+        gain[d - 1] = -((-gain[d - 1]).max(gain[d]));
+    }
+    gain[0]
 }

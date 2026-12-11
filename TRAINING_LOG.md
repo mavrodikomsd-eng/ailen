@@ -32,6 +32,9 @@
 | **Эндшпили HQ3** | Сложные окончания 4–11 фигур + Stockfish (`8K` узлов, `MultiPV=4`) | `50,000` | `~5.5 мин` | `data/endgames_hq3/` |
 | **Stockfish HQ2** | Миттельшпильные позиции + Stockfish (`8K` узлов, `MultiPV=4`) | `30,000` | `~3 мин` | `data/stockfish_hq2/` |
 | **Фиксы `v3`** | `6` self-play партий `v3` (`991` ход) + `5` партий `AilenBOT` с Lichess (`1,224` позиции, `524` ошибки `>= 50 cp`, Stockfish `15K` узлов) | `1,224` | `~3 мин` | `data/fixes_v3/fix_0000.bin` |
+| **Фиксы `v4`** | `15` партий `AilenBOT` с Lichess (`747` ходов, `ACPL=49.5`, `237` ошибок `>= 50 cp` ×4, Stockfish `20K` узлов `MultiPV=4`) | `948` | `~2 мин` | `data/fixes_v4/fix_0000.bin` |
+| **Stockfish HQ3** | Острые миттельшпили (`gen_elite_hq.py`, `10–14K` узлов Stockfish, `MultiPV=4`, разрыв >=35 cp или `|eval|<=250`) | `90,000` | `~13 мин` | `data/stockfish_hq3/` |
+| **Эндшпили 6–7** | Случайные 6–7-фигурные окончания (`gen_elite_hq.py`, `12K` узлов Stockfish, `MultiPV=4`) | `60,000` | `~3 мин` | `data/endgames_67/` |
 
 ---
 
@@ -60,6 +63,10 @@
 | **`ailen-medium-v3`** | `10,485,332` | `4.13M` (`lichess_hq4` + `puzzles` + `puzzles_sf` + `stockfish_hq/hq2` + `endgames_hq/hq2/hq3` + `gm_clean` + `fixes`), онлайн-дистилляция от `large-v1.1`, `--resume medium-v2.1` | 1 эп., `bs=512`, `lr=2.5e-4`, `alpha=0.65`, `T=1.5`, `BF16` | **~32 мин** | **`~2,095 pos/s`** | `2.0500` |
 | **`ailen-medium-v3.1`** | `10,485,332` | `229.8K` Stage 2 догон (`--resume medium-v3`) | 2 эп., `bs=512`, `lr=1e-4`, `BF16` | **~2.5 мин** | `~3,232 pos/s` | `1.5721` |
 | **`ailen-medium-v3.2`** | `10,485,332` | `231.0K` (`fixes_v3` + `puzzles_sf` + `stockfish_hq/hq2` + `endgames_hq/hq2/hq3` + `gm_clean` + `fixes`), дистилляция-доводка от `large-v1.1`, `--resume medium-v3` | 2 эп., `bs=512`, `lr=6e-5`, `alpha=0.45`, `T=1.5`, `BF16` | **~3.5 мин** | `~2,089 pos/s` | `1.5893` |
+| `ailen-medium-v4` | `10,485,332` | `1.57M` (`fixes_v4` + `stockfish_hq/hq2` + `endgames` + `puzzles` + `lichess_hq4`), дистилляция от `large-v1.1`, `--resume medium-v3` | 1 эп., `bs=512`, `lr=3.5e-5`, `alpha=0.45`, `BF16` | **~12 мин** | `~2,240 pos/s` | `1.9381` |
+| **`ailen-large-v1.2`** | `25,736,268` | `2.11M` (`stockfish_hq3` + `endgames_67` + `puzzles` + `gm` + `fixes` + `lichess_hq4`, `--resume large-v1.1`) | 1 эп., `bs=256`, `lr=2e-5`, `EMA=0.999`, `surprise=0.35`, `BF16` | **~18 мин** | `~1,944 pos/s` | — |
+| `ailen-medium-v5` | `10,485,332` | `2.11M` (`stockfish_hq3` + `endgames_67` + `lichess_hq4`), дистилляция от `large-v1.2`, `--resume medium-v3` | 1 эп., `bs=512`, `lr=2.5e-5`, `alpha=0.55`, `EMA=0.999`, `BF16` | **~14 мин** | **`~2,589 pos/s`** | `1.9836` |
+| **`ailen-medium-v6`** | `10,485,332` | `335.3K` чистый Stockfish (`stockfish_hq..hq3` + `endgames_hq..67` + `puzzles_sf` + `fixes_v3/v4`, без `large` и без `lichess_hq4`), `--resume medium-v3` | 1 эп., `bs=512`, `lr=1e-5`, `EMA=0.999`, `surprise=0`, `BF16` | **~1.5 мин** | **`~3,790 pos/s`** | `1.9324` |
 
 ---
 
@@ -83,7 +90,11 @@
 | **`ailen-large-v1.1`** | Top-1 `90.0%` / Top-3 `98.5%` | `77.8%` | Учитель для дистилляции (`25.7M`); на `puzzles_0001`: `85.3%` Top-1 / `93.9%` WDL |
 | **`ailen-medium-v3`** | Top-1 `88.6%` / **Top-3 `98.6%`** | `77.5%` | **vs `SF 2650` (`2500` уз.): `3/1/4` (`43.8%`, `~2606 Elo`)** · vs `v1.4-magnus`: `4.5/8` · **`97.4%` WDL** на `puzzles_0001` |
 | `ailen-medium-v3.1` | Top-1 `89.6%` / Top-3 `98.4%` | `77.3%` | Эксперимент Stage 2 поверх дистилляции: `86.7%` Top-1 на `puzzles_0001`, но `~2513 Elo` vs `SF 2650` (`2/1/5`) |
-| **`ailen-medium-v3.2`** | Top-1 `88.9%` / `98.5%` | `76.9%` | **Сбалансированный флагман `AilenBOT`:** **vs `SF 2650` (`2500` уз.): `2/2/4` (`37.5%`, `~2561 Elo`)** · рекорд **Top-3 `97.1%`** на `puzzles_0001` (`86.2%` Top-1, `93.1%` WDL) · `3.5/8` vs `v2.1` |
+| **`ailen-medium-v3.2`** | Top-1 `88.9%` / `98.5%` | `76.9%` | vs `SF 2650` (`2500` уз.): `2/2/8` (`25.0%`, `~2459 Elo` на 12 парт.) · `97.1%` Top-3 на `puzzles_0001` |
+| `ailen-medium-v4` | Top-1 `89.3%` / `98.7%` | `77.6%` | `97.5%` WDL на `puzzles_0001`, но парный матч vs `v3`: `5/4/11` (`-107.5 Elo`) |
+| `ailen-large-v1.2` | Top-1 `90.1%` / `98.2%` | `75.8%` | Учитель (`25.7M`), на `puzzles_0001`: `84.8%` / `96.5%` / `93.7%` |
+| `ailen-medium-v5` | Top-1 `88.3%` / `98.3%` | `75.5%` | Парный матч vs `v3` (`40` парт.): `15/3/22` (`41.2%`, `-61.4 Elo`) — `large` утянул WDL |
+| **`ailen-medium-v6`** | Top-1 `88.8%` / `98.3%` | `77.5%` | **Новый флагман `AilenBOT`:** парный матч vs `v3` (`16` парт., `1200` уз.): **`9/2/5` (`62.5%`, `+88.7 Elo`)** · `puzzles_0001`: `85.7% / 96.8% / 96.4%` |
 
 ---
 
@@ -93,3 +104,5 @@
 - **Дистилляция (`python/distill.py`):** онлайн-перенос знаний от `ailen-medium-v1.4-magnus` в быструю `ailen-small-v4-distill` в `BF16` с автоэкспортом `.onnx` и `-fp16.onnx`.
 - **Экспорт ONNX (`export_onnx.py`):** смешанный `FP16Wrapper` (тело в FP16, `policy` и `value` головы в FP32, что убрало переполнение `inf` в логитах).
 - **Ailen Arena (`arena/`):** добавлена живая панель **`AilenBOT (Lichess)`** (`/api/bot_status`) с текущим статусом, рейтингами и прямой ссылкой на игру + группировка моделей по категориям.
+- **MCTS Шаг 1 (`src/mcts.rs`, `src/uci.rs`):** убран `0.992` дисконт с обычных оценок и защищены форсированные маты, добавлен `ln N` рост `cpuct`, `FPU` от `sqrt(visited_policy)`, температура политики `T=1.18`, быстрый `SEE` (`see_cp`) с бустом приоров для шахов/взятий, UCI-опция `EndgameShaping` и корректный знак `contempt` через `root_stm`.
+- **Обучение и тестирование (`python/`):** добавлены `ModelEMA` и `apply_surprise_weights` в `train.py`/`distill.py`, генератор `gen_elite_hq.py` (CPU Stockfish `MultiPV=4`), а также быстрый парный тестер `match_eval.py` с постоянными воркерами и SPRT LLR.

@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from model import AILEN_PRESETS, AilenNet
-from train import ShardDataset, collate_batch, export_model_onnx
+from train import ModelEMA, ShardDataset, apply_surprise_weights, collate_batch, export_model_onnx
 from export_onnx import FP16Wrapper, INPUT_PLANES
 
 
@@ -34,6 +34,7 @@ def compute_distill_loss(
     temp: float,
     value_weight: float,
     use_bf16: bool,
+    surprise_power: float = 0.0,
 ):
     with torch.no_grad():
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -49,24 +50,27 @@ def compute_distill_loss(
     # Soft policy distillation (KL with temperature T)
     t_probs_T = F.softmax(t_policy / temp, dim=-1)
     s_log_probs_T = F.log_softmax(s_policy / temp, dim=-1)
-    kl_policy = F.kl_div(s_log_probs_T, t_probs_T, reduction="batchmean") * (temp * temp)
+    per_kl_policy = F.kl_div(s_log_probs_T, t_probs_T, reduction="none").sum(dim=-1) * (temp * temp)
 
     # Hard/sparse dataset target CE
     target_policy = torch.zeros_like(s_policy)
     target_policy.scatter_add_(1, move_idx, move_prob.float())
     s_log_probs = F.log_softmax(s_policy, dim=-1)
-    ce_policy = -(target_policy * s_log_probs).sum(dim=-1).mean()
+    per_ce_policy = -(target_policy * s_log_probs).sum(dim=-1)
 
-    policy_loss = alpha * kl_policy + (1.0 - alpha) * ce_policy
+    per_policy_loss = alpha * per_kl_policy + (1.0 - alpha) * per_ce_policy
 
     # WDL distillation + true WDL target
     t_wdl_probs = F.softmax(t_wdl, dim=-1)
     s_log_wdl = F.log_softmax(s_wdl, dim=-1)
-    kl_wdl = F.kl_div(s_log_wdl, t_wdl_probs, reduction="batchmean")
-    ce_wdl = -(wdl.float() * s_log_wdl).sum(dim=-1).mean()
-    value_loss = alpha * kl_wdl + (1.0 - alpha) * ce_wdl
+    per_kl_wdl = F.kl_div(s_log_wdl, t_wdl_probs, reduction="none").sum(dim=-1)
+    per_ce_wdl = -(wdl.float() * s_log_wdl).sum(dim=-1)
+    per_value_loss = alpha * per_kl_wdl + (1.0 - alpha) * per_ce_wdl
 
-    total_loss = policy_loss + value_weight * value_loss
+    per_total = per_policy_loss + value_weight * per_value_loss
+    total_loss = apply_surprise_weights(per_total, surprise_power)
+    ce_policy = per_ce_policy.mean()
+    ce_wdl = per_ce_wdl.mean()
     hard_val_loss = ce_policy + value_weight * ce_wdl
     return total_loss, hard_val_loss.item(), ce_policy.item(), ce_wdl.item()
 
@@ -108,6 +112,8 @@ def main():
     parser.add_argument("--value-weight", type=float, default=0.5)
     parser.add_argument("--val-frac", type=float, default=0.02)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--ema-decay", type=float, default=0.999, help="EMA weight decay (0 disables)")
+    parser.add_argument("--surprise-power", type=float, default=0.35, help="Surprise loss weighting exponent (0 disables)")
     args = parser.parse_args()
 
     shard_paths = collect_shards(args.data)
@@ -170,6 +176,7 @@ def main():
     optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=1e-4, fused=(device.type == "cuda"))
     total_steps = max(1, len(train_loader) * args.epochs)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
+    ema = ModelEMA(student, decay=args.ema_decay)
 
     weights_dir = Path(args.weights_dir)
     weights_dir.mkdir(parents=True, exist_ok=True)
@@ -190,12 +197,13 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
             loss, _, _, _ = compute_distill_loss(
-                student, teacher, x, wdl, move_idx, move_prob, args.alpha, args.temp, args.value_weight, use_bf16
+                student, teacher, x, wdl, move_idx, move_prob, args.alpha, args.temp, args.value_weight, use_bf16, args.surprise_power
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
             optimizer.step()
             scheduler.step()
+            ema.update(student)
 
             bs = x.shape[0]
             running_loss += loss.item() * bs
@@ -210,6 +218,7 @@ def main():
                 )
 
         # Validation on hard dataset targets (comparable with train.py)
+        ema.apply_shadow(student)
         student.eval()
         val_sum = 0.0
         val_pol = 0.0
@@ -222,7 +231,7 @@ def main():
                 move_idx = move_idx.to(device, non_blocking=True)
                 move_prob = move_prob.to(device, non_blocking=True)
                 _, h_loss, p_loss, v_loss = compute_distill_loss(
-                    student, teacher, x, wdl, move_idx, move_prob, args.alpha, args.temp, args.value_weight, use_bf16
+                    student, teacher, x, wdl, move_idx, move_prob, args.alpha, args.temp, args.value_weight, use_bf16, 0.0
                 )
                 bs = x.shape[0]
                 val_sum += h_loss * bs
@@ -233,13 +242,14 @@ def main():
         val_loss = val_sum / max(1, val_n)
         print(
             f"--> Epoch {epoch} done: val_loss={val_loss:.4f} "
-            f"(policy={val_pol/max(1,val_n):.4f}, wdl={val_wdl/max(1,val_n):.4f})",
+            f"(policy={val_pol/max(1,val_n):.4f}, wdl={val_wdl/max(1,val_n):.4f}, EMA={args.ema_decay > 0})",
             flush=True,
         )
         if val_loss < best_val:
             best_val = val_loss
             torch.save({"model": student.state_dict(), "preset": args.preset, "val_loss": val_loss}, pt_path)
             print(f"    Saved best checkpoint to {pt_path}", flush=True)
+        ema.restore(student)
 
     # Load best and export FP32 + FP16 ONNX
     best_ckpt = torch.load(pt_path, map_location="cpu", weights_only=True)

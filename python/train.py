@@ -63,7 +63,52 @@ def collate_batch(batch):
     )
 
 
-def compute_loss(model, x, wdl, move_idx, move_prob, value_weight: float):
+class ModelEMA:
+    """Maintains an exponential moving average of model weights and buffers."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
+        self.decay = decay
+        self.shadow: dict[str, torch.Tensor] = {}
+        self.backup: dict[str, torch.Tensor] = {}
+        if decay > 0.0:
+            for k, v in model.state_dict().items():
+                self.shadow[k] = v.detach().clone()
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module):
+        if self.decay <= 0.0:
+            return
+        d = self.decay
+        for k, v in model.state_dict().items():
+            if not v.is_floating_point():
+                self.shadow[k].copy_(v)
+            else:
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+
+    def apply_shadow(self, model: torch.nn.Module):
+        if self.decay <= 0.0:
+            return
+        self.backup = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        model.load_state_dict(self.shadow, strict=True)
+
+    def restore(self, model: torch.nn.Module):
+        if self.decay <= 0.0 or not self.backup:
+            return
+        model.load_state_dict(self.backup, strict=True)
+        self.backup = {}
+
+
+def apply_surprise_weights(per_sample_loss: torch.Tensor, power: float) -> torch.Tensor:
+    if power <= 0.0:
+        return per_sample_loss.mean()
+    with torch.no_grad():
+        mean_l = per_sample_loss.mean().clamp_min(1e-4)
+        w = (per_sample_loss / mean_l).pow(power).clamp(0.5, 2.5)
+        w = w / w.mean().clamp_min(1e-4)
+    return (per_sample_loss * w).mean()
+
+
+def compute_loss(model, x, wdl, move_idx, move_prob, value_weight: float, surprise_power: float = 0.0):
     policy_logits, wdl_logits = model.forward_logits(x)
     policy_logits = policy_logits.float()
     wdl_logits = wdl_logits.float()
@@ -73,13 +118,14 @@ def compute_loss(model, x, wdl, move_idx, move_prob, value_weight: float):
     target_policy.scatter_add_(1, move_idx, move_prob.float())
 
     log_probs = F.log_softmax(policy_logits, dim=-1)
-    policy_loss = -(target_policy * log_probs).sum(dim=-1).mean()
+    per_policy = -(target_policy * log_probs).sum(dim=-1)
 
     wdl_log_probs = F.log_softmax(wdl_logits, dim=-1)
-    value_loss = -(wdl.float() * wdl_log_probs).sum(dim=-1).mean()
+    per_value = -(wdl.float() * wdl_log_probs).sum(dim=-1)
 
-    total_loss = policy_loss + value_weight * value_loss
-    return total_loss, policy_loss.item(), value_loss.item()
+    per_total = per_policy + value_weight * per_value
+    total_loss = apply_surprise_weights(per_total, surprise_power)
+    return total_loss, per_policy.mean().item(), per_value.mean().item()
 
 
 def export_model_onnx(model: AilenNet, out_path: Path):
@@ -116,6 +162,8 @@ def main():
     parser.add_argument("--value-weight", type=float, default=0.5)
     parser.add_argument("--val-frac", type=float, default=0.02)
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--ema-decay", type=float, default=0.999, help="EMA weight decay (0 disables)")
+    parser.add_argument("--surprise-power", type=float, default=0.35, help="Surprise loss weighting exponent (0 disables)")
     args = parser.parse_args()
 
     shard_paths: list[Path] = []
@@ -171,6 +219,7 @@ def main():
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4, fused=(device.type == "cuda"))
     total_steps = max(1, len(train_loader) * args.epochs)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=args.lr * 0.05)
+    ema = ModelEMA(model, decay=args.ema_decay)
 
     weights_dir = Path(args.weights_dir)
     weights_dir.mkdir(parents=True, exist_ok=True)
@@ -192,12 +241,13 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 loss, p_loss, v_loss = compute_loss(
-                    model, x, wdl, move_idx, move_prob, args.value_weight
+                    model, x, wdl, move_idx, move_prob, args.value_weight, args.surprise_power
                 )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
+            ema.update(model)
 
             running_loss += loss.item()
             running_p += p_loss
@@ -212,6 +262,7 @@ def main():
                     f"{sps:.0f} pos/s"
                 )
 
+        ema.apply_shadow(model)
         if len(val_ds) > 0:
             model.eval()
             val_loss = 0.0
@@ -224,12 +275,12 @@ def main():
                     move_prob = move_prob.to(device, non_blocking=True)
                     with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                         loss, _, _ = compute_loss(
-                            model, x, wdl, move_idx, move_prob, args.value_weight
+                            model, x, wdl, move_idx, move_prob, args.value_weight, 0.0
                         )
                     val_loss += loss.item()
                     val_steps += 1
             avg_val = val_loss / max(1, val_steps)
-            print(f"Epoch {epoch} val_loss={avg_val:.4f}")
+            print(f"Epoch {epoch} val_loss={avg_val:.4f} (EMA={args.ema_decay > 0})")
         else:
             avg_val = running_loss / max(1, len(train_loader))
 
@@ -244,6 +295,7 @@ def main():
             else:
                 model.to(device)
             print(f"Saved best checkpoint -> {pt_path} & {onnx_path}")
+        ema.restore(model)
 
 
 if __name__ == "__main__":

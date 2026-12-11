@@ -136,6 +136,11 @@ pub fn run_uci_loop() {
                     "option name SyzygyPath type string default <empty>"
                 )
                 .ok();
+                writeln!(
+                    stdout,
+                    "option name EndgameShaping type check default true"
+                )
+                .ok();
                 writeln!(stdout, "uciok").ok();
                 stdout.flush().ok();
             }
@@ -409,6 +414,9 @@ fn handle_setoption(state: &mut UciState, args: &[&str]) {
             if let Ok(v) = value.parse::<f32>() {
                 state.cfg.opening_temp = (v / 100.0).clamp(0.0, 2.0);
             }
+        }
+        "endgameshaping" => {
+            state.cfg.endgame_shaping = value.eq_ignore_ascii_case("true");
         }
         "syzygypath" => {
             state.syzygy_path = value.clone();
