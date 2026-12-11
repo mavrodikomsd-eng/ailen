@@ -3,6 +3,8 @@ import numpy as np
 import chess
 
 INPUT_PLANES = 20
+EXTRA_PLANES = 9
+TOTAL_PLANES = INPUT_PLANES + EXTRA_PLANES
 POLICY_SIZE = 4168
 MAX_POLICY_TARGETS = 8
 
@@ -15,6 +17,20 @@ SHARD_DTYPE = np.dtype(
         ("wdl", np.float32, (3,)),
         ("move_indices", np.uint16, (MAX_POLICY_TARGETS,)),
         ("move_probs", np.float32, (MAX_POLICY_TARGETS,)),
+    ],
+    align=False,
+)
+
+SHARD_V7_DTYPE = np.dtype(
+    [
+        ("planes_bb", np.uint64, (18,)),
+        ("halfmove", np.uint8),
+        ("num_moves", np.uint8),
+        ("pad", np.uint16),
+        ("wdl", np.float32, (3,)),
+        ("move_indices", np.uint16, (MAX_POLICY_TARGETS,)),
+        ("move_probs", np.float32, (MAX_POLICY_TARGETS,)),
+        ("extra_bb", np.uint64, (EXTRA_PLANES,)),
     ],
     align=False,
 )
@@ -111,6 +127,54 @@ def unpack_planes_batch(planes_bb: np.ndarray, halfmove: np.ndarray) -> np.ndarr
     out[:, 18, :] = np.clip(halfmove.astype(np.float32)[:, None] / 100.0, 0.0, 1.0)
     out[:, 19, :] = 1.0
     return out.reshape(b, INPUT_PLANES, 8, 8)
+
+
+def unpack_planes_v7_batch(
+    planes_bb: np.ndarray, halfmove: np.ndarray, extra_bb: np.ndarray
+) -> np.ndarray:
+    """Unpacks `(B, 18)` + halfmove + `(B, 9)` extra_bb into `(B, 29, 8, 8)` float32."""
+    b = planes_bb.shape[0]
+    out = np.zeros((b, TOTAL_PLANES, 64), dtype=np.float32)
+    bit_positions = np.arange(64, dtype=np.uint64)
+    out[:, :18, :] = ((planes_bb[:, :, None] >> bit_positions[None, None, :]) & np.uint64(1)).astype(
+        np.float32
+    )
+    out[:, 18, :] = np.clip(halfmove.astype(np.float32)[:, None] / 100.0, 0.0, 1.0)
+    out[:, 19, :] = 1.0
+    out[:, 20:TOTAL_PLANES, :] = (
+        (extra_bb[:, :, None] >> bit_positions[None, None, :]) & np.uint64(1)
+    ).astype(np.float32)
+    return out.reshape(b, TOTAL_PLANES, 8, 8)
+
+
+_M1 = np.uint64(0x5555_5555_5555_5555)
+_M2 = np.uint64(0x3333_3333_3333_3333)
+_M4 = np.uint64(0x0F0F_0F0F_0F0F_0F0F)
+
+
+def flip_bb_horizontal(bb: np.ndarray) -> np.ndarray:
+    """Mirrors uint64 bitboards horizontally (`sq ^ 7`)."""
+    b = ((bb >> np.uint64(1)) & _M1) | ((bb & _M1) << np.uint64(1))
+    b = ((b >> np.uint64(2)) & _M2) | ((b & _M2) << np.uint64(2))
+    return ((b >> np.uint64(4)) & _M4) | ((b & _M4) << np.uint64(4))
+
+
+def flip_move_indices_horizontal(move_idx: np.ndarray) -> np.ndarray:
+    """Mirrors policy indices horizontally (`file -> 7 - file`)."""
+    out = move_idx.copy()
+    norm = out < 4096
+    f_sq = (out[norm] // 64) ^ 7
+    t_sq = (out[norm] % 64) ^ 7
+    out[norm] = f_sq * 64 + t_sq
+    up = ~norm
+    if np.any(up):
+        rel = out[up] - 4096
+        ff = 7 - (rel // 9)
+        rem = rel % 9
+        df = 2 - (rem // 3)
+        p = rem % 3
+        out[up] = 4096 + ff * 9 + df * 3 + p
+    return out
 
 
 def cp_to_win_prob(cp: float) -> float:

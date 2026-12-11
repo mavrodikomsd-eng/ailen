@@ -10,7 +10,7 @@ use rand::Rng;
 
 use crate::eval::{BatchEvalOutput, Evaluator};
 use crate::move_map::{move_to_policy_index, move_to_uci, POLICY_SIZE};
-use crate::position::{Position, TENSOR_SIZE};
+use crate::position::{Position, PLANE_SIZE, TENSOR_SIZE, TOTAL_TENSOR_SIZE};
 use crate::syzygy::{SyzygyTables, TbOutcome};
 
 #[derive(Clone, Debug)]
@@ -483,14 +483,24 @@ impl MctsEngine {
                             }
                         }
                         if let Some(pbuf) = planes_buf.as_deref_mut() {
-                            let offset = len * TENSOR_SIZE;
-                            if pbuf.len() < offset + TENSOR_SIZE {
-                                pbuf.resize(offset + TENSOR_SIZE, 0.0);
+                            let tsize = evaluator.input_planes() * PLANE_SIZE;
+                            let offset = len * tsize;
+                            if pbuf.len() < offset + tsize {
+                                pbuf.resize(offset + tsize, 0.0);
                             }
-                            let dst: &mut [f32; TENSOR_SIZE] = (&mut pbuf[offset..offset + TENSOR_SIZE])
-                                .try_into()
-                                .expect("exact tensor slice");
-                            leaves[len].pos.to_planes(dst);
+                            if tsize == TOTAL_TENSOR_SIZE {
+                                let dst: &mut [f32; TOTAL_TENSOR_SIZE] =
+                                    (&mut pbuf[offset..offset + TOTAL_TENSOR_SIZE])
+                                        .try_into()
+                                        .expect("exact 29-plane slice");
+                                leaves[len].pos.to_planes_29(dst);
+                            } else {
+                                let dst: &mut [f32; TENSOR_SIZE] =
+                                    (&mut pbuf[offset..offset + TENSOR_SIZE])
+                                        .try_into()
+                                        .expect("exact 20-plane slice");
+                                leaves[len].pos.to_planes(dst);
+                            }
                         }
                         pending_set.insert(leaf_idx);
                         leaves[len].node_idx = leaf_idx;

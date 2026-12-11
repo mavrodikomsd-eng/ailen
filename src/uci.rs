@@ -603,7 +603,9 @@ fn allocate_move_time_ms(
                 }
             }
             TimeRegime::RapidPlus => {
-                if rem_ms >= 240_000 {
+                if rem_ms >= 600_000 && inc_ms >= 3_000 {
+                    24_000
+                } else if rem_ms >= 240_000 {
                     14_000
                 } else if rem_ms >= 90_000 {
                     9_000

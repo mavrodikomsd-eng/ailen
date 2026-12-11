@@ -23,7 +23,8 @@ def evaluate_puzzles_on_shard(
 
     ckpt = torch.load(onnx_or_pt_path, map_location="cpu", weights_only=True)
     preset = ckpt.get("preset", "small")
-    model = AilenNet.from_preset(preset)
+    in_planes = ckpt.get("in_planes", 20)
+    model = AilenNet.from_preset(preset, in_planes=in_planes)
     model.load_state_dict(ckpt["model"])
     model.eval()
 

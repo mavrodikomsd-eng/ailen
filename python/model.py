@@ -49,13 +49,14 @@ class ResSEBlock(nn.Module):
 
 
 class AilenNet(nn.Module):
-    def __init__(self, channels: int = 64, blocks: int = 6, head_dim: int = 32):
+    def __init__(self, channels: int = 64, blocks: int = 6, head_dim: int = 32, in_planes: int = INPUT_PLANES):
         super().__init__()
+        self.in_planes = in_planes
         self.head_dim = head_dim
         self.scale = head_dim ** -0.5
 
         self.stem = nn.Sequential(
-            nn.Conv2d(INPUT_PLANES, channels, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(in_planes, channels, kernel_size=3, padding=1, bias=False),
             nn.BatchNorm2d(channels),
             nn.SiLU(),
         )
@@ -83,7 +84,7 @@ class AilenNet(nn.Module):
         self.value_fc2 = nn.Linear(128, 3)
 
     @classmethod
-    def from_preset(cls, name: str) -> nn.Module:
+    def from_preset(cls, name: str, in_planes: int = INPUT_PLANES) -> nn.Module:
         cfg = AILEN_PRESETS[name]
         if cfg.get("arch") == "transformer":
             return ChessformerNet(
@@ -93,7 +94,7 @@ class AilenNet(nn.Module):
                 mlp_dim=cfg["mlp_dim"],
                 head_dim=cfg["head_dim"],
             )
-        return cls(channels=cfg["channels"], blocks=cfg["blocks"], head_dim=cfg["head_dim"])
+        return cls(channels=cfg["channels"], blocks=cfg["blocks"], head_dim=cfg["head_dim"], in_planes=in_planes)
 
     def forward_logits(self, x: torch.Tensor):
         b = x.shape[0]

@@ -7,7 +7,9 @@ use ort::session::Session;
 use ort::value::TensorRef;
 
 use crate::move_map::{move_to_policy_index, POLICY_SIZE};
-use crate::position::{Position, INPUT_PLANES, TENSOR_SIZE};
+use crate::position::{
+    Position, INPUT_PLANES, PLANE_SIZE, TENSOR_SIZE, TOTAL_PLANES, TOTAL_TENSOR_SIZE,
+};
 
 #[derive(Clone, Debug)]
 pub struct EvalOutput {
@@ -24,6 +26,10 @@ pub struct BatchEvalOutput {
 }
 
 pub trait Evaluator: Send + Sync {
+    fn input_planes(&self) -> usize {
+        INPUT_PLANES
+    }
+
     fn evaluate_batch(&self, positions: &[&Position]) -> Vec<EvalOutput>;
 
     fn supports_preencoded(&self) -> bool {
@@ -57,6 +63,20 @@ pub struct OnnxEvaluator {
     _env: Environment,
     state: Mutex<OrtState>,
     pub backend: String,
+    pub input_planes: usize,
+}
+
+fn detect_input_planes(session: &Session) -> usize {
+    if let Some(inp) = session.inputs().first() {
+        if let Some(shape) = inp.dtype().tensor_shape() {
+            if let Some(&c) = shape.get(1) {
+                if c == TOTAL_PLANES as i64 {
+                    return TOTAL_PLANES;
+                }
+            }
+        }
+    }
+    INPUT_PLANES
 }
 
 fn ensure_ort_env() -> Result<Environment, String> {
@@ -119,13 +139,15 @@ impl OnnxEvaluator {
 
             match cuda_res {
                 Ok(session) => {
+                    let input_planes = detect_input_planes(&session);
                     return Ok(Self {
                         _env: env,
                         state: Mutex::new(OrtState {
                             session,
-                            input_buf: Vec::with_capacity(256 * TENSOR_SIZE),
+                            input_buf: Vec::with_capacity(256 * input_planes * PLANE_SIZE),
                         }),
                         backend: "CUDA".to_string(),
+                        input_planes,
                     });
                 }
                 Err(err) => {
@@ -143,13 +165,15 @@ impl OnnxEvaluator {
 
             match dml_res {
                 Ok(session) => {
+                    let input_planes = detect_input_planes(&session);
                     return Ok(Self {
                         _env: env,
                         state: Mutex::new(OrtState {
                             session,
-                            input_buf: Vec::with_capacity(256 * TENSOR_SIZE),
+                            input_buf: Vec::with_capacity(256 * input_planes * PLANE_SIZE),
                         }),
                         backend: "DirectML-GPU".to_string(),
+                        input_planes,
                     });
                 }
                 Err(err) => {
@@ -163,39 +187,54 @@ impl OnnxEvaluator {
             .commit_from_file(path_ref)
             .map_err(|e| format!("Failed to load ONNX model '{}': {e}", path_ref.display()))?;
 
+        let input_planes = detect_input_planes(&session);
         Ok(Self {
             _env: env,
             state: Mutex::new(OrtState {
                 session,
-                input_buf: Vec::with_capacity(256 * TENSOR_SIZE),
+                input_buf: Vec::with_capacity(256 * input_planes * PLANE_SIZE),
             }),
             backend: "CPU".to_string(),
+            input_planes,
         })
     }
 }
 
 impl Evaluator for OnnxEvaluator {
+    fn input_planes(&self) -> usize {
+        self.input_planes
+    }
+
     fn evaluate_batch(&self, positions: &[&Position]) -> Vec<EvalOutput> {
         let batch = positions.len();
         if batch == 0 {
             return Vec::new();
         }
 
+        let planes = self.input_planes;
+        let tensor_size = planes * PLANE_SIZE;
         let mut guard = self.state.lock().expect("ORT session mutex poisoned");
-        let needed = batch * TENSOR_SIZE;
+        let needed = batch * tensor_size;
         guard.input_buf.resize(needed, 0.0);
 
         for (i, pos) in positions.iter().enumerate() {
-            let offset = i * TENSOR_SIZE;
-            let dst: &mut [f32; TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TENSOR_SIZE])
-                .try_into()
-                .expect("exact tensor slice");
-            pos.to_planes(dst);
+            let offset = i * tensor_size;
+            if planes == TOTAL_PLANES {
+                let dst: &mut [f32; TOTAL_TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TOTAL_TENSOR_SIZE])
+                    .try_into()
+                    .expect("exact 29-plane slice");
+                pos.to_planes_29(dst);
+            } else {
+                let dst: &mut [f32; TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TENSOR_SIZE])
+                    .try_into()
+                    .expect("exact 20-plane slice");
+                pos.to_planes(dst);
+            }
         }
 
         let OrtState { session, input_buf } = &mut *guard;
         let input_tensor =
-            TensorRef::from_array_view(([batch, INPUT_PLANES, 8, 8], &input_buf[..needed]))
+            TensorRef::from_array_view(([batch, planes, 8, 8], &input_buf[..needed]))
                 .expect("valid input tensor shape");
 
         let outputs = session
@@ -233,10 +272,11 @@ impl Evaluator for OnnxEvaluator {
         if batch == 0 {
             return;
         }
-        let needed = batch * TENSOR_SIZE;
+        let planes = self.input_planes;
+        let needed = batch * planes * PLANE_SIZE;
         let mut guard = self.state.lock().expect("ORT session mutex poisoned");
         let input_tensor =
-            TensorRef::from_array_view(([batch, INPUT_PLANES, 8, 8], &flat_planes[..needed]))
+            TensorRef::from_array_view(([batch, planes, 8, 8], &flat_planes[..needed]))
                 .expect("valid input tensor shape");
 
         let outputs = guard
@@ -268,21 +308,30 @@ impl Evaluator for OnnxEvaluator {
             return;
         }
 
+        let planes = self.input_planes;
+        let tensor_size = planes * PLANE_SIZE;
         let mut guard = self.state.lock().expect("ORT session mutex poisoned");
-        let needed = batch * TENSOR_SIZE;
+        let needed = batch * tensor_size;
         guard.input_buf.resize(needed, 0.0);
 
         for (i, pos) in positions.iter().enumerate() {
-            let offset = i * TENSOR_SIZE;
-            let dst: &mut [f32; TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TENSOR_SIZE])
-                .try_into()
-                .expect("exact tensor slice");
-            pos.to_planes(dst);
+            let offset = i * tensor_size;
+            if planes == TOTAL_PLANES {
+                let dst: &mut [f32; TOTAL_TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TOTAL_TENSOR_SIZE])
+                    .try_into()
+                    .expect("exact 29-plane slice");
+                pos.to_planes_29(dst);
+            } else {
+                let dst: &mut [f32; TENSOR_SIZE] = (&mut guard.input_buf[offset..offset + TENSOR_SIZE])
+                    .try_into()
+                    .expect("exact 20-plane slice");
+                pos.to_planes(dst);
+            }
         }
 
         let OrtState { session, input_buf } = &mut *guard;
         let input_tensor =
-            TensorRef::from_array_view(([batch, INPUT_PLANES, 8, 8], &input_buf[..needed]))
+            TensorRef::from_array_view(([batch, planes, 8, 8], &input_buf[..needed]))
                 .expect("valid input tensor shape");
 
         let outputs = session
