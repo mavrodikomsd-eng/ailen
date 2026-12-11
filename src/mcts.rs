@@ -446,7 +446,7 @@ impl MctsEngine {
 
                 match engine.nodes[leaf_idx].state {
                     NodeState::Terminal(val_parent, wdl_node) => {
-                        engine.backup_path(&leaves[len].path, val_parent, wdl_node, false);
+                        engine.backup_path(&leaves[len].path, val_parent, wdl_node, true);
                         *total_evals_ref += 1;
                     }
                     NodeState::Unexpanded => {
